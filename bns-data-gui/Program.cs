@@ -2142,13 +2142,28 @@ string PlatformPasswordHash(string loginName, string password) =>
         System.Text.Encoding.UTF8.GetBytes($"{loginName}:{password}")));
 
 // sqlcmd returns pipe-separated rows; -h -1 drops the header. NULLs arrive as "NULL".
-List<string[]> SqlQuery(string database, string sql)
+// utf8: for Thai/Chinese text (GoodsDb names). sqlcmd only honors -f 65001 for -o file output --
+// piped stdout goes through the console codepage and turns such text into '?' -- so UTF-8
+// queries round-trip a temp file instead of reading stdout.
+List<string[]> SqlQuery(string database, string sql, bool utf8 = false)
 {
-    var (ok, output) = RunProcessSync("sqlcmd", new[]
+    var args = new List<string> { "-S", Pf().SqlInstance, "-d", database, "-Q", sql, "-h", "-1", "-W", "-s", "|" };
+    string output;
+    if (utf8)
     {
-        "-S", Pf().SqlInstance, "-d", database, "-Q", sql, "-h", "-1", "-W", "-s", "|",
-    });
-    if (!ok) throw new InvalidOperationException("sqlcmd failed: " + output[..Math.Min(300, output.Length)]);
+        var tmp = Path.Combine(Path.GetTempPath(), $"bns-gui-sql-{Guid.NewGuid():N}.txt");
+        args.AddRange(new[] { "-f", "65001", "-o", tmp });
+        var (ok, _) = RunProcessSync("sqlcmd", args);
+        if (!ok) throw new InvalidOperationException("sqlcmd failed for " + database);
+        output = File.Exists(tmp) ? File.ReadAllText(tmp, System.Text.Encoding.UTF8) : "";
+        try { File.Delete(tmp); } catch { }
+    }
+    else
+    {
+        var (ok, o) = RunProcessSync("sqlcmd", args);
+        if (!ok) throw new InvalidOperationException("sqlcmd failed: " + o[..Math.Min(300, o.Length)]);
+        output = o;
+    }
     var rows = new List<string[]>();
     foreach (var line in output.Split('\n', StringSplitOptions.RemoveEmptyEntries))
     {
@@ -2452,6 +2467,150 @@ app.MapPost("/api/platform/reset-password", (ResetPasswordRequest body) =>
     return Results.Json(new { ok = del == 1, newUserId = newUid, relinked, deletedOldUser = del == 1 });
 });
 
+// ---- Goods catalogue picker: GoodsDb SKU -> GoodsItems -> GameItems.GameItemKey -> overlay itemdata id.
+// GameItemKey decodes to the itemdata id (base64 big-endian int32); the overlay (AppConfig.DbPath)
+// then supplies the game-side view -- family-table alias + icon and the client_text display name --
+// so the picker can show exactly what the player would see in-game. Catalog is ~1000 rows and
+// effectively static; cached for 60s so every keystroke doesn't spawn three sqlcmd processes.
+GoodsCatalogCache? goodsCache = null;
+
+app.MapGet("/api/platform/goods", (string? search) =>
+{
+    var q = (search ?? "").Trim();
+    if (q.Length > 40) return Results.Json(new { ok = false, error = "search too long" });
+    try { goodsCache ??= BuildGoodsCatalog(); }
+    catch (Exception ex) { return Results.Json(new { ok = false, error = "goods catalog unavailable: " + ex.Message }); }
+    if ((DateTime.UtcNow - goodsCache.At).TotalSeconds > 60)
+        goodsCache = BuildGoodsCatalog();
+    var isNum = long.TryParse(q, out var qn);
+    var matches = goodsCache.Goods.Where(g =>
+    {
+        if (q.Length == 0) return true;
+        if (isNum && (g.GoodsId == qn || g.Items.Any(i => i.ItemId == qn || i.GameItemId == qn))) return true;
+        if (isNum && g.GoodsId.ToString().StartsWith(q)) return true;
+        return g.Name.Contains(q, StringComparison.OrdinalIgnoreCase)
+            || g.Items.Any(i => i.ZhName.Contains(q, StringComparison.OrdinalIgnoreCase)
+                || (i.OverlayName ?? "").Contains(q, StringComparison.OrdinalIgnoreCase)
+                || (i.Alias ?? "").Contains(q, StringComparison.OrdinalIgnoreCase));
+    }).Take(60).ToList();
+    return Results.Json(new
+    {
+        ok = true, count = matches.Count, cacheAt = goodsCache.At,
+        goods = matches.Select(g => new
+        {
+            goodsId = g.GoodsId, name = g.Name, saleStatus = g.SaleStatus,
+            items = g.Items.Select(i => new
+            {
+                itemId = i.ItemId, gameItemId = i.GameItemId,
+                name = i.OverlayName ?? i.ZhName, zhName = i.ZhName, alias = i.Alias,
+                icon = i.Icon, quantity = i.Quantity, itemType = i.ItemType, family = i.Family,
+            }),
+        }),
+    });
+});
+
+GoodsCatalogCache BuildGoodsCatalog()
+{
+    var goods = SqlQuery("GoodsDb", """
+SET NOCOUNT ON;
+SELECT GoodsId, ISNULL(GoodsName,''), ISNULL(GoodsType,-1), ISNULL(SaleStatus,-1) FROM Goods ORDER BY GoodsId;
+""", utf8: true);
+    var comps = SqlQuery("GoodsDb", """
+SET NOCOUNT ON;
+SELECT GoodsId, ItemId, ISNULL(ItemQuantity,1), ISNULL(CAST(IsSelectableItem AS int),0) FROM GoodsItems ORDER BY GoodsId, ItemId;
+""", utf8: true);
+    var keys = SqlQuery("GoodsDb", """
+SET NOCOUNT ON;
+SELECT ItemId, ISNULL(GameItemKey,'') FROM GameItems;
+""", utf8: true);
+    var items = SqlQuery("GoodsDb", """
+SET NOCOUNT ON;
+SELECT ItemId, ISNULL(ItemName,''), ISNULL(ItemType,-1) FROM Items;
+""", utf8: true);
+
+    // platform ItemId -> itemdata id. GameItemKey is base64 of a 4-byte big-endian int
+    // (verified: 80241 "AAyQcg==" -> 823410 General_Grocery_Coin_0135). Pseudo-items
+    // (153 VIP 90 Days, 99999 VIP points) have no GameItems row and stay null.
+    var gameIds = new Dictionary<long, long>();
+    foreach (var k in keys)
+    {
+        try
+        {
+            var b = Convert.FromBase64String(k[1]);
+            if (b.Length >= 4)
+            {
+                var v = (uint)(b[0] << 24 | b[1] << 16 | b[2] << 8 | b[3]);
+                if (v > 0) gameIds[Convert.ToInt64(k[0])] = v;
+            }
+        }
+        catch { }
+    }
+    var zhNames = items.ToDictionary(r => Convert.ToInt64(r[0]), r => r[1]);
+    var itemTypes = items.ToDictionary(r => Convert.ToInt64(r[0]), r => int.Parse(r[2]));
+
+    // Overlay pass: family tables give alias + icon (already in /api/icon's name format),
+    // client_text resolves the name2 key ("Item.Name2.<alias>") to the display string.
+    var overlay = new Dictionary<long, (string? Name2, string? Alias, string? Icon, string Family)>();
+    using (var conn = new SqliteConnection($"Data Source={AppConfig.DbPath}"))
+    {
+        conn.Open();
+        foreach (var (family, table) in new[] { ("grocery", "client_item_grocery"), ("costume", "client_item_costume"), ("accessory", "client_item_accessory"), ("weapon", "client_item_weapon"), ("gem", "client_item_gem") })
+            foreach (var chunk in gameIds.Values.Distinct().Select(v => v.ToString()).ToList().Chunk(400))
+            {
+                using var cmd = conn.CreateCommand();
+                var ps = chunk.Select((_, i) => $"@p{i}").ToList();
+                cmd.CommandText = $"SELECT id, alias, name2, icon FROM \"{table}\" WHERE id IN ({string.Join(",", ps)})";
+                for (var i = 0; i < chunk.Length; i++) cmd.Parameters.AddWithValue(ps[i], chunk[i]);
+                using var r = cmd.ExecuteReader();
+                while (r.Read())
+                {
+                    var id = Convert.ToInt64(r.GetValue(0));
+                    if (!overlay.ContainsKey(id))
+                        overlay[id] = (r.IsDBNull(2) ? null : Convert.ToString(r.GetValue(2)),
+                                      r.IsDBNull(1) ? null : Convert.ToString(r.GetValue(1)),
+                                      r.IsDBNull(3) ? null : Convert.ToString(r.GetValue(3)), family);
+                }
+            }
+        var texts = new Dictionary<string, string>();
+        var nameKeys = overlay.Values.Where(o => o.Name2 != null).Select(o => o.Name2!)
+            .Concat(overlay.Values.Where(o => o.Alias != null).Select(o => "Item.Name." + o.Alias!)).Distinct().ToList();
+        foreach (var chunk in nameKeys.Chunk(400))
+        {
+            using var cmd = conn.CreateCommand();
+            var ps = chunk.Select((_, i) => $"@p{i}").ToList();
+            cmd.CommandText = $"SELECT alias, text FROM client_text WHERE alias IN ({string.Join(",", ps)})";
+            for (var i = 0; i < chunk.Length; i++) cmd.Parameters.AddWithValue(ps[i], chunk[i]);
+            using var r = cmd.ExecuteReader();
+            while (r.Read()) texts[Convert.ToString(r.GetValue(0))!] = Convert.ToString(r.GetValue(1))!;
+        }
+        // resolve names into a parallel map (tuples are immutable; keep it simple)
+        var resolvedNames = new Dictionary<long, string?>();
+        foreach (var (id, o) in overlay)
+            resolvedNames[id] = (o.Name2 != null && texts.TryGetValue(o.Name2, out var t)) ? t
+                : (o.Alias != null && texts.TryGetValue("Item.Name." + o.Alias, out var t2)) ? t2 : null;
+
+        var byGoods = new Dictionary<long, List<GoodsComponent>>();
+        foreach (var c in comps)
+        {
+            var gid = Convert.ToInt64(c[0]);
+            var iid = Convert.ToInt64(c[1]);
+            long? gameId = gameIds.TryGetValue(iid, out var g) ? g : null;
+            (string? Name2, string? Alias, string? Icon, string Family) o = (null, null, null, "");
+            if (gameId != null && overlay.TryGetValue(gameId.Value, out var ov)) o = ov;
+            string? overlayName = gameId != null && resolvedNames.TryGetValue(gameId.Value, out var on) ? on : null;
+            if (!byGoods.TryGetValue(gid, out var list)) byGoods[gid] = list = new List<GoodsComponent>();
+            list.Add(new GoodsComponent(iid, gameId,
+                zhNames.TryGetValue(iid, out var zh) ? zh : "",
+                itemTypes.TryGetValue(iid, out var it) ? it : -1,
+                int.Parse(c[2]), c[3] == "1",
+                overlayName, o.Alias, o.Icon, o.Family));
+        }
+        var skus = goods.Select(g => new GoodsSku(Convert.ToInt64(g[0]), g[1], int.Parse(g[2]), int.Parse(g[3]),
+            byGoods.TryGetValue(Convert.ToInt64(g[0]), out var items2) ? items2 : new List<GoodsComponent>())).ToList();
+        return new GoodsCatalogCache(DateTime.UtcNow, skus);
+    }
+}
+
 app.MapGet("/api/icon", async (string? name) =>
 {
     if (string.IsNullOrWhiteSpace(name)) return Results.NotFound();
@@ -2483,6 +2642,12 @@ record PlatformVerifyRequest(string LoginName, string Password);
 record GrantCurrencyRequest(string UserId, long Amount, string? Reason);
 record SendItemRequest(string UserId, long GoodsId, int Quantity, int? GameServerId, string? CharName);
 record ResetPasswordRequest(string UserId, string NewPassword, bool? DryRun);
+// GoodsDb snapshot for the send-item picker: SKU -> bundled components, each resolved through
+// GameItems.GameItemKey to its overlay (itemdata) entry.
+record GoodsCatalogCache(DateTime At, List<GoodsSku> Goods);
+record GoodsSku(long GoodsId, string Name, int GoodsType, int SaleStatus, List<GoodsComponent> Items);
+record GoodsComponent(long ItemId, long? GameItemId, string ZhName, int ItemType, int Quantity, bool Selectable,
+    string? OverlayName, string? Alias, string? Icon, string Family);
 record FamilyConfig(string ServerTable, string ClientTable, string? ConfigTable);
 record DuplicateItemRequest(long TemplateId, long TemplateLevel, long? NewId, long? NewLevel, string? Name, string? Description);
 record CloneRowRequest(long TemplateRow, string Alias);

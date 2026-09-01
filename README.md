@@ -83,7 +83,11 @@ BnSFindings repo: findings/stservers-platform-map.md, findings/stservers-capabil
 - **Grant NCoin** — inserts a ledger row into `VirtualCurrencyDb.Deposits` with balance chaining
   (restart VirtualCurrencySrv for the running service to notice).
 - **Send item** — queues a row into `DeliveryDb.DeliveryReception` (experimental: whether the
-  running DeliverySrv picks up externally inserted rows is unverified).
+  running DeliverySrv picks up externally inserted rows is unverified). The goods picker above the
+  form searches the `GoodsDb` catalogue (999 shop SKUs) and resolves each SKU through
+  `GoodsItems` → `GameItems.GameItemKey` (base64 big-endian int = the itemdata id) to the overlay's
+  item entry, showing the in-game display name (`client_text`), alias, family and atlas icon.
+  Bundles show every component (pseudo-items like VIP days/points have no itemdata id and no icon).
 - **Reset password** — SRP verifiers are AuthSrv-internal (custom construction), so a reset
   rebuilds the account via AppGate and relinks every UserId-keyed row across the platform DBs
   (dry-run plan shown first).
