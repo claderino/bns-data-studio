@@ -295,3 +295,18 @@ a { color: var(--accent); }
 .ref-wrap { position: relative; flex: 1; min-width: 0; display: flex; }
 .ref-wrap input { width: 100%; }
 .ref-wrap .attr-suggest { left: 0; right: 0; }
+
+/* platform goods dropdown (send-item picker) */
+.pf-dropdown {
+  position: absolute; top: calc(100% - 2px); left: 0; right: 0; z-index: 40;
+  max-height: 300px; overflow: auto; background: var(--bg-raised);
+  border: 1px solid var(--border); border-radius: 8px;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, .55);
+}
+.pf-dropdown .goods-row {
+  display: flex; align-items: center; gap: 8px; padding: 6px 8px; cursor: pointer;
+  border-bottom: 1px solid var(--border-soft);
+}
+.pf-dropdown .goods-row:last-child { border-bottom: none; }
+.pf-dropdown .goods-row:hover { background: var(--bg-hover); }
+.pf-dropdown .goods-row.pf-active { background: var(--purple-soft); }

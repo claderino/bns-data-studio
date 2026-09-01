@@ -2471,7 +2471,7 @@ app.MapPost("/api/platform/reset-password", (ResetPasswordRequest body) =>
 // GameItemKey decodes to the itemdata id (base64 big-endian int32); the overlay (AppConfig.DbPath)
 // then supplies the game-side view -- family-table alias + icon and the client_text display name --
 // so the picker can show exactly what the player would see in-game. Catalog is ~1000 rows and
-// effectively static; cached for 60s so every keystroke doesn't spawn three sqlcmd processes.
+// effectively static; cached for 5 minutes so the live-search dropdown stays snappy.
 GoodsCatalogCache? goodsCache = null;
 
 app.MapGet("/api/platform/goods", (string? search) =>
@@ -2480,7 +2480,7 @@ app.MapGet("/api/platform/goods", (string? search) =>
     if (q.Length > 40) return Results.Json(new { ok = false, error = "search too long" });
     try { goodsCache ??= BuildGoodsCatalog(); }
     catch (Exception ex) { return Results.Json(new { ok = false, error = "goods catalog unavailable: " + ex.Message }); }
-    if ((DateTime.UtcNow - goodsCache.At).TotalSeconds > 60)
+    if ((DateTime.UtcNow - goodsCache.At).TotalMinutes > 5)
         goodsCache = BuildGoodsCatalog();
     var isNum = long.TryParse(q, out var qn);
     var matches = goodsCache.Goods.Where(g =>

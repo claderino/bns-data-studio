@@ -851,12 +851,15 @@ function platformRenderForms() {
      <div class="faint" style="margin-top:6px">Writes a NCoin deposit row (currency 51). Restart VirtualCurrencySrv for the running service to see it.</div>`;
   $("#pf-item").innerHTML = (sel ? `<div class="sub" style="margin-bottom:6px">receiver: <b>${esc(sel.user.loginName)}</b></div>` : `<div class="empty">select an account above</div>`) +
     `<div class="sub" style="margin:2px 0 4px">Goods catalogue <span class="faint">(GoodsDb SKU → itemdata via GameItemKey)</span></div>
-     <div style="display:flex;gap:8px;margin-bottom:6px">
-       <input id="pi-search" placeholder="name, alias or id… (empty = first 60)" style="flex:1"
-         onkeydown="if(event.key==='Enter')platformGoodsSearch()">
-       <button class="btn btn-sm" onclick="platformGoodsSearch()">Find goods</button>
-     </div>
-     <div id="pf-goods-results" style="max-height:280px;overflow:auto;margin-bottom:8px"></div>` +
+     <div id="pf-goods-wrap" style="position:relative;margin-bottom:6px">
+       <div style="display:flex;gap:8px">
+         <input id="pi-search" placeholder="Type to search goods — name, alias or id…" style="flex:1" autocomplete="off"
+           oninput="pfGoodsDebounce()" onkeydown="pfGoodsKey(event)">
+         <button class="btn btn-sm" onclick="platformGoodsSearch()" title="Run the search (empty input lists the first 60)">Search</button>
+       </div>
+       <div id="pf-goods-results" class="pf-dropdown" style="display:none"></div>
+       <div id="pf-goods-picked" class="faint" style="margin-top:4px;font-size:12px"></div>
+     </div>` +
     formRows([["GoodsId", "pi-goods", "80162"], ["Quantity", "pi-qty", "1"], ["GameServerId", "pi-srv", "7801"], ["Char name (optional)", "pi-char", ""]]) +
     `<button class="btn btn-sm" onclick="platformSendItem()" ${sel ? "" : "disabled"}>Queue delivery</button>
      <div class="faint" style="margin-top:6px">GoodsId must be a GoodsDb shop SKU (use the catalogue above) — the platform resolves it to itemdata items at delivery time. Pickup of external rows by DeliverySrv is unverified.</div>`;
@@ -954,14 +957,32 @@ async function platformSendItem() {
 }
 
 let pfGoods = [];
+let pfGoodsIdx = -1;
+let pfGoodsTimer = null;
+let pfGoodsReq = 0;
+
+// debounce keystrokes into one API call; empty input closes the dropdown
+function pfGoodsDebounce() {
+  clearTimeout(pfGoodsTimer);
+  const q = pfVal("pi-search") || "";
+  if (!q.trim()) { pfGoodsClose(); return; }
+  pfGoodsTimer = setTimeout(platformGoodsSearch, 250);
+}
+
 async function platformGoodsSearch() {
   const q = pfVal("pi-search") || "";
-  $("#pf-goods-results").innerHTML = `<div class="empty">searching…</div>`;
+  const box = $("#pf-goods-results");
+  if (!box) return;
+  box.style.display = "block";
+  box.innerHTML = `<div class="empty" style="padding:8px">searching…</div>`;
+  const reqId = ++pfGoodsReq;
   const r = await API.get(`/api/platform/goods?search=${encodeURIComponent(q)}`).catch((e) => null);
-  if (!r || !r.ok) { $("#pf-goods-results").innerHTML = `<div class="empty">${esc(r?.error || "search failed")}</div>`; return; }
+  if (reqId !== pfGoodsReq) return; // a newer keystroke already answered
+  if (!r || !r.ok) { box.innerHTML = `<div class="empty" style="padding:8px">${esc(r?.error || "search failed")}</div>`; return; }
   pfGoods = r.goods;
-  $("#pf-goods-results").innerHTML = r.goods.length
-    ? r.goods.map((g) => {
+  pfGoodsIdx = -1;
+  box.innerHTML = r.goods.length
+    ? r.goods.map((g, i) => {
       const icons = g.items.slice(0, 5).map((it) => it.icon
         ? `<img class="entity-icon" style="width:28px;height:28px;flex:none" loading="lazy" src="/api/icon?name=${encodeURIComponent(it.icon)}" onerror="this.style.visibility='hidden'">`
         : `<div class="entity-icon" style="width:28px;height:28px;flex:none" title="${it.zhName || "platform item " + it.itemId}"></div>`).join("");
@@ -972,16 +993,46 @@ async function platformGoodsSearch() {
         g.items.length > 1 ? `${g.items.length}-item bundle` : null,
         main && main.quantity > 1 ? `×${main.quantity}` : null,
       ].filter(Boolean).map(esc).join(" · ");
-      return `<div class="goods-row" id="pgr-${g.goodsId}" style="display:flex;align-items:center;gap:8px;padding:4px 2px;border-bottom:1px solid rgba(128,128,128,.2)">
+      return `<div class="goods-row" id="pgr-${g.goodsId}" data-i="${i}" onclick="platformPickGoods(${g.goodsId})" title="${esc(g.name)}">
         <div style="display:flex;gap:2px">${icons}</div>
         <div style="flex:1;min-width:0">
           <div style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis"><b>${esc(main?.name || g.name)}</b> <span class="faint">#${g.goodsId}</span></div>
           <div class="faint" style="font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${sub}</div>
         </div>
-        <button class="btn btn-sm" onclick="platformPickGoods(${g.goodsId})">Use</button>
+        <button class="btn btn-sm" onclick="event.stopPropagation();platformPickGoods(${g.goodsId})">Use</button>
       </div>`;
     }).join("")
-    : `<div class="empty">no goods match</div>`;
+    : `<div class="empty" style="padding:8px">no goods match</div>`;
+}
+
+// keyboard nav while the dropdown is open: arrows move, Enter picks, Esc closes
+function pfGoodsKey(e) {
+  const box = $("#pf-goods-results");
+  const open = box && box.style.display !== "none";
+  if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+    e.preventDefault();
+    if (!open) { platformGoodsSearch(); return; }
+    if (!pfGoods.length) return;
+    pfGoodsIdx = (pfGoodsIdx + (e.key === "ArrowDown" ? 1 : -1) + pfGoods.length) % pfGoods.length;
+    pfGoodsPaint();
+  } else if (e.key === "Enter") {
+    if (open && pfGoodsIdx >= 0 && pfGoods[pfGoodsIdx]) { e.preventDefault(); platformPickGoods(pfGoods[pfGoodsIdx].goodsId); }
+  } else if (e.key === "Escape") {
+    pfGoodsClose();
+  }
+}
+
+function pfGoodsPaint() {
+  document.querySelectorAll("#pf-goods-results .goods-row").forEach((el) =>
+    el.classList.toggle("pf-active", Number(el.dataset.i) === pfGoodsIdx));
+  const active = document.querySelector(`#pf-goods-results .goods-row[data-i="${pfGoodsIdx}"]`);
+  if (active) active.scrollIntoView({ block: "nearest" });
+}
+
+function pfGoodsClose() {
+  const box = $("#pf-goods-results");
+  if (box) box.style.display = "none";
+  pfGoodsIdx = -1;
 }
 
 function platformPickGoods(id) {
@@ -989,10 +1040,22 @@ function platformPickGoods(id) {
   if (!g) return;
   const inp = document.getElementById("pi-goods");
   if (inp) inp.value = String(id);
-  document.querySelectorAll("#pf-goods-results .goods-row").forEach((el) => (el.style.background = ""));
-  const row = document.getElementById(`pgr-${id}`);
-  if (row) row.style.background = "rgba(139,92,246,.18)";
+  const main = g.items[0];
+  const chip = $("#pf-goods-picked");
+  if (chip) {
+    const label = `${esc(main?.name || g.name)} <span class="mono">#${g.goodsId}</span>${g.items.length > 1 ? ` · ${g.items.length}-item bundle` : ""}`;
+    chip.innerHTML = (main?.icon
+      ? `<img class="entity-icon" style="width:18px;height:18px;vertical-align:-4px" loading="lazy" src="/api/icon?name=${encodeURIComponent(main.icon)}" onerror="this.style.display='none'"> `
+      : "") + label;
+  }
+  pfGoodsClose();
 }
+
+// close the dropdown when clicking anywhere outside it
+document.addEventListener("click", (e) => {
+  const wrap = document.getElementById("pf-goods-wrap");
+  if (wrap && !wrap.contains(e.target)) pfGoodsClose();
+});
 
 async function platformReset(dryRun) {
   if (!platformAccount) return;
