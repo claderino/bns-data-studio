@@ -102,3 +102,8 @@ BnSFindings repo: findings/stservers-platform-map.md, findings/stservers-capabil
 Connection settings (gate URLs, app id/secret, SQL instance) default to this machine's layout and
 can be overridden via the `platform` section of `gui-settings.json`. Treat the Config folder of
 D:\StServers and the settings file as secrets.
+
+The GUI auto-starts at boot via the Scheduled Task **"BnS Data Studio GUI"** (runs
+`bns-data-gui/start-gui.cmd` as SYSTEM; its SQL access is the `NT AUTHORITY\SYSTEM` login with
+db_owner on the platform DBs). After a rebuild, restart it with
+`schtasks /Run /TN "BnS Data Studio GUI"` so production stays task-managed.
