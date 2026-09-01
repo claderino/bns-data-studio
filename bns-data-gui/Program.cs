@@ -12,13 +12,14 @@
 // copies under scratch/gui-workingtree/, so this tool can never silently mutate the actual reference data
 // this whole project's findings are built from.
 using System.Diagnostics;
+using System.IO.Compression;
 using Microsoft.Data.Sqlite;
 
 // Repo root (the folder holding bns-data-gui/, bns-datafile-builder/, bns-xml-loader/,
 // bnsdat-cli/, unified-overlay/). Tool and manifest paths below resolve from here so the repo
 // runs from wherever it is cloned; DATA paths (the DB, defs, working trees, game install) stay
 // absolute -- they are machine-specific volumes, see README.md.
-var repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", ".."));
+var repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", ".."));
 
 var AppConfig = new
 {
@@ -101,6 +102,51 @@ var AppConfig = new
     WritebackScript = Path.Combine(repoRoot, @"unified-overlay\writeback-targeted.rb"),
 
 };
+
+// ---- Web-configurable deploy settings (gui-settings.json next to the DB) ------------------------
+// Deploy destinations live in a small JSON file so they can be repointed from the UI without a
+// rebuild: the live server trees that "Deploy server" full-file-syncs into, and optional overrides
+// for the game-install dat paths that "Deploy to game" installs into (the install may move; builds
+// already read from workspace-owned trees). Absent/null values keep the compiled-in defaults.
+// Written on first run with the current known-good D:\service layout as defaults.
+var SettingsPath = Path.Combine(Path.GetDirectoryName(AppConfig.DbPath)!, "gui-settings.json");
+var JsonOpts = new System.Text.Json.JsonSerializerOptions
+{
+    PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase,
+    WriteIndented = true,
+};
+var Settings = LoadSettings();
+
+GuiSettingsData LoadSettings()
+{
+    if (File.Exists(SettingsPath))
+    {
+        try
+        {
+            var s = System.Text.Json.JsonSerializer.Deserialize<GuiSettingsData>(File.ReadAllText(SettingsPath), JsonOpts);
+            if (s != null) { s.ServerDeployTargets ??= new(); return s; }
+        }
+        catch (Exception ex) { Console.Error.WriteLine($"settings: cannot parse {SettingsPath}: {ex.Message} -- using defaults"); }
+    }
+    var fresh = new GuiSettingsData
+    {
+        // Full gamedaemon trees only. The projection daemons (achievement/duelbot/arenalobby/craft/
+        // market/ranking) carry column/row SUBSETS of these tables (findings/daemon-data-layout.md) --
+        // a full-file copy would clobber their subsets and daemon-exclusive columns. They stay served
+        // by the unified write-back's surgical attribute fan-out instead. Addable below if ever needed.
+        ServerDeployTargets = new()
+        {
+            new DeployTarget { Name = "GameDaemon01", Path = @"D:\service\GameDaemon01\data\GameData_GARENA.zip" },
+            new DeployTarget { Name = "ArenaDaemon01", Path = @"D:\service\ArenaDaemon01\data\GameData_GARENA.zip" },
+            new DeployTarget { Name = "DungeonDaemon01", Path = @"D:\service\DungeonDaemon01\data\GameData_GARENA.zip" },
+        },
+    };
+    SaveSettings(fresh);
+    return fresh;
+}
+
+void SaveSettings(GuiSettingsData s) =>
+    File.WriteAllText(SettingsPath, System.Text.Json.JsonSerializer.Serialize(s, JsonOpts));
 
 var Families = new Dictionary<string, FamilyConfig>
 {
@@ -1394,8 +1440,8 @@ app.MapPost("/api/deploy-client", (string? action) =>
 
 (string name, string built, string game)[] BuildDeployPairs() => new[]
 {
-    ("xml.dat", AppConfig.DatXmlTemplateDir.Replace(".files", ""), AppConfig.GameXmlDatPath),
-    ("local.dat", AppConfig.DatLocalTemplateDir.Replace(".files", ""), AppConfig.GameLocalDatPath),
+    ("xml.dat", AppConfig.DatXmlTemplateDir.Replace(".files", ""), Settings.GameXmlDatPath ?? AppConfig.GameXmlDatPath),
+    ("local.dat", AppConfig.DatLocalTemplateDir.Replace(".files", ""), Settings.GameLocalDatPath ?? AppConfig.GameLocalDatPath),
 };
 
 string FileHash(string path)
@@ -1404,6 +1450,245 @@ string FileHash(string path)
     using var fs = File.OpenRead(path);
     return Convert.ToHexString(md5.ComputeHash(fs));
 }
+
+// ---- Server push & deploy (settings + status + install; closes the edit-once loop server-side) --
+// "Push server" exports single families into the server working tree, and the unified write-back's
+// surgical fan-out patches attribute-level edits into the live D:\service trees -- but no path ever
+// installed a WHOLE tree: raw-table edits, cloned rows and anything the fan-out doesn't model stayed
+// in scratch forever. deploy-server closes that gap:
+//   1. refresh the ENTIRE working tree from SQLite via export-tree (the DB is the post-write-back
+//      truth -- verified 2026-09-01: the staging/server-files trees drift, 101 root tables there
+//      were stale vs the DB after the 2026-08-24 sweeps);
+//   2. for each configured live target, overwrite every XML that ALREADY exists there (never adds
+//      or removes files), skipping byte-identical ones, and keep a one-time per-target
+//      <dir>.zcode-bak.zip holding each file's pre-tooling content the first time it is replaced.
+// Targets are web-configurable (/api/settings); defaults are the three full gamedaemon trees only.
+
+var DeployLogPath = Path.Combine(AppConfig.ServerWorkingTree, "..", "server-deploy-log.json");
+
+List<ServerDeployLogEntry> LoadDeployLog()
+{
+    try { return System.Text.Json.JsonSerializer.Deserialize<List<ServerDeployLogEntry>>(File.ReadAllText(DeployLogPath), JsonOpts) ?? new(); }
+    catch { return new(); }
+}
+
+void AppendDeployLog(ServerDeployLogEntry entry)
+{
+    var log = LoadDeployLog();
+    log.Add(entry);
+    if (log.Count > 200) log = log.Skip(log.Count - 200).ToList();
+    Directory.CreateDirectory(Path.GetDirectoryName(DeployLogPath)!);
+    File.WriteAllText(DeployLogPath, System.Text.Json.JsonSerializer.Serialize(log, JsonOpts));
+}
+
+List<(string rel, string full)> ServerSourceXmls() =>
+    Directory.EnumerateFiles(AppConfig.ServerWorkingTree, "*.xml", SearchOption.AllDirectories)
+        .Where(p => !p.Contains(@"\.git\"))
+        .Select(p => (rel: Path.GetRelativePath(AppConfig.ServerWorkingTree, p), full: p))
+        .OrderBy(t => t.rel, StringComparer.OrdinalIgnoreCase)
+        .ToList();
+
+// Per-request hash memoization: the source tree is hashed once and shared across every target.
+string HashCached(Dictionary<string, string> cache, string path)
+{
+    if (cache.TryGetValue(path, out var h)) return h;
+    var v = FileHash(path);
+    cache[path] = v;
+    return v;
+}
+
+(int matched, int missing, int differ, List<string> sample) ScanTarget(
+    List<(string rel, string full)> source, string targetPath, bool deep, Dictionary<string, string> hashCache)
+{
+    int matched = 0, missing = 0, differ = 0;
+    var sample = new List<string>();
+    foreach (var (rel, full) in source)
+    {
+        var dst = Path.Combine(targetPath, rel);
+        if (!File.Exists(dst)) { missing++; continue; }
+        matched++;
+        var differs = deep
+            ? HashCached(hashCache, full) != HashCached(hashCache, dst)
+            : new FileInfo(full).Length != new FileInfo(dst).Length; // cheap check; deep=1 MD5-compares
+        if (differs) { differ++; if (sample.Count < 10) sample.Add(rel); }
+    }
+    return (matched, missing, differ, sample);
+}
+
+app.MapGet("/api/settings", () => Results.Json(new
+{
+    ok = true,
+    settingsPath = SettingsPath,
+    serverWorkingTree = AppConfig.ServerWorkingTree,
+    serverDeployTargets = Settings.ServerDeployTargets,
+    gameXmlDatPath = Settings.GameXmlDatPath ?? AppConfig.GameXmlDatPath,
+    gameXmlDatDefault = AppConfig.GameXmlDatPath,
+    gameXmlDatOverride = Settings.GameXmlDatPath,
+    gameLocalDatPath = Settings.GameLocalDatPath ?? AppConfig.GameLocalDatPath,
+    gameLocalDatDefault = AppConfig.GameLocalDatPath,
+    gameLocalDatOverride = Settings.GameLocalDatPath,
+}));
+
+app.MapPut("/api/settings", (GuiSettingsData body) =>
+{
+    var targets = (body.ServerDeployTargets ?? new List<DeployTarget>())
+        .Select(t => new DeployTarget { Name = (t.Name ?? "").Trim(), Path = (t.Path ?? "").Trim() })
+        .ToList();
+    targets.RemoveAll(t => t.Name.Length == 0 && t.Path.Length == 0);
+    for (var i = 0; i < targets.Count; i++)
+        if (targets[i].Name.Length == 0) targets[i].Name = "target " + (i + 1);
+    var noPath = targets.Where(t => t.Path.Length == 0).Select(t => t.Name).ToList();
+    if (noPath.Count > 0)
+        return Results.Json(new { ok = false, error = "targets with no path: " + string.Join(", ", noPath) });
+    var dupes = targets.GroupBy(t => t.Name, StringComparer.OrdinalIgnoreCase).Where(g => g.Count() > 1).Select(g => g.Key).ToList();
+    if (dupes.Count > 0)
+        return Results.Json(new { ok = false, error = "duplicate target names: " + string.Join(", ", dupes) });
+    var xmlDat = string.IsNullOrWhiteSpace(body.GameXmlDatPath) ? null : body.GameXmlDatPath.Trim();
+    var localDat = string.IsNullOrWhiteSpace(body.GameLocalDatPath) ? null : body.GameLocalDatPath.Trim();
+    foreach (var (label, p) in new[] { ("gameXmlDatPath", xmlDat), ("gameLocalDatPath", localDat) })
+        if (p != null && !Directory.Exists(Path.GetDirectoryName(p)))
+            return Results.Json(new { ok = false, error = $"{label}: directory does not exist: {Path.GetDirectoryName(p)}" });
+    Settings.ServerDeployTargets = targets;
+    Settings.GameXmlDatPath = xmlDat;
+    Settings.GameLocalDatPath = localDat;
+    SaveSettings(Settings);
+    return Results.Json(new { ok = true });
+});
+
+app.MapGet("/api/server-deploy-status", async (bool? deep) =>
+{
+    if (!Directory.Exists(AppConfig.ServerWorkingTree))
+        return Results.Json(new { ok = false, error = $"server working tree missing: {AppConfig.ServerWorkingTree}" });
+    var source = await Task.Run(ServerSourceXmls);
+    long totalBytes = 0; var newest = DateTime.MinValue;
+    foreach (var (_, full) in source)
+    {
+        var fi = new FileInfo(full);
+        totalBytes += fi.Length;
+        if (fi.LastWriteTime > newest) newest = fi.LastWriteTime;
+    }
+    var log = LoadDeployLog();
+    var hashCache = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+    var targets = new List<object>();
+    foreach (var t in Settings.ServerDeployTargets)
+    {
+        if (!Directory.Exists(t.Path))
+        {
+            targets.Add(new { t.Name, t.Path, exists = false, backupExists = false, lastDeployAt = (string?)null });
+            continue;
+        }
+        var (matched, missing, differ, sample) = await Task.Run(() => ScanTarget(source, t.Path, deep == true, hashCache));
+        var last = log.LastOrDefault(e => string.Equals(e.Target, t.Name, StringComparison.OrdinalIgnoreCase));
+        targets.Add(new
+        {
+            t.Name, t.Path, exists = true,
+            backupExists = File.Exists(t.Path + ".zcode-bak.zip"),
+            lastDeployAt = last?.At,
+            lastDeployUpdated = last?.Updated,
+            matched, missing, differCount = differ, differSample = sample,
+            scan = deep == true ? "md5" : "size",
+        });
+    }
+    return Results.Json(new
+    {
+        ok = true,
+        source = new { path = AppConfig.ServerWorkingTree, fileCount = source.Count, totalBytes, newestWrite = newest.ToString("yyyy-MM-dd HH:mm") },
+        targets,
+    });
+});
+
+app.MapPost("/api/deploy-server", async (string? action, string? target, bool? refresh) =>
+{
+    if (action == "restore")
+    {
+        var t = Settings.ServerDeployTargets.FirstOrDefault(x => string.Equals(x.Name, target, StringComparison.OrdinalIgnoreCase));
+        if (t == null) return Results.Json(new { ok = false, error = $"unknown target '{target}'" });
+        var bak = t.Path + ".zcode-bak.zip";
+        if (!File.Exists(bak)) return Results.Json(new { ok = false, error = $"no backup exists for {t.Name}" });
+        var restored = 0;
+        using (var zip = System.IO.Compression.ZipFile.OpenRead(bak))
+            foreach (var entry in zip.Entries)
+            {
+                var dst = Path.Combine(t.Path, entry.FullName);
+                Directory.CreateDirectory(Path.GetDirectoryName(dst)!);
+                entry.ExtractToFile(dst, overwrite: true);
+                restored++;
+            }
+        AppendDeployLog(new ServerDeployLogEntry { At = DateTime.Now.ToString("yyyy-MM-dd HH:mm"), Target = t.Name, Restored = restored });
+        return Results.Json(new { ok = true, results = new[] { new { name = t.Name, ok = true, restored } } });
+    }
+
+    var doRefresh = refresh != false;
+    string? refreshOutput = null;
+    if (doRefresh)
+    {
+        if (!Directory.Exists(AppConfig.ServerWorkingTree))
+            return Results.Json(new { ok = false, error = $"server working tree missing: {AppConfig.ServerWorkingTree}" });
+        var (refreshOk, output) = await RunProcess(AppConfig.XmlLoaderExe,
+            new[] { "export-tree", AppConfig.DbPath, AppConfig.ServerSourceRoot, AppConfig.ServerWorkingTree, "server_" });
+        refreshOutput = output;
+        if (!refreshOk)
+            return Results.Json(new { ok = false, stage = "refresh", error = "export-tree failed", output });
+    }
+
+    var source = await Task.Run(ServerSourceXmls);
+    var hashCache = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+    var results = new List<object>();
+    var allOk = true;
+    foreach (var t in Settings.ServerDeployTargets)
+    {
+        try
+        {
+            if (!Directory.Exists(t.Path))
+            {
+                allOk = false;
+                results.Add(new { t.Name, ok = false, error = "target directory does not exist" });
+                continue;
+            }
+            int updated = 0, unchanged = 0, missing = 0;
+            var files = new List<string>();
+            System.IO.Compression.ZipArchive? backupZip = null;
+            HashSet<string>? backedUp = null;
+            try
+            {
+                foreach (var (rel, full) in source)
+                {
+                    var dst = Path.Combine(t.Path, rel);
+                    if (!File.Exists(dst)) { missing++; continue; }
+                    if (HashCached(hashCache, full) == HashCached(hashCache, dst)) { unchanged++; continue; }
+                    // First time THIS file gets replaced anywhere, keep its current (pre-tooling)
+                    // content in the target's one-time backup zip.
+                    backupZip ??= ZipFile.Open(t.Path + ".zcode-bak.zip", ZipArchiveMode.Update);
+                    backedUp ??= backupZip.Entries.Select(e => e.FullName).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                    var entryName = rel.Replace('\\', '/');
+                    if (!backedUp.Contains(entryName))
+                    {
+                        var entry = backupZip.CreateEntry(entryName, System.IO.Compression.CompressionLevel.Fastest);
+                        using (var entryStream = entry.Open())
+                        using (var targetStream = File.OpenRead(dst))
+                            targetStream.CopyTo(entryStream);
+                        backedUp.Add(entryName);
+                    }
+                    File.Copy(full, dst, overwrite: true);
+                    updated++;
+                    if (files.Count < 15) files.Add(rel);
+                }
+            }
+            finally { backupZip?.Dispose(); }
+            AppendDeployLog(new ServerDeployLogEntry
+            {
+                At = DateTime.Now.ToString("yyyy-MM-dd HH:mm"), Target = t.Name, Updated = updated, Unchanged = unchanged, Missing = missing,
+            });
+            results.Add(new { t.Name, ok = true, updated, unchanged, missing, backup = t.Path + ".zcode-bak.zip", files });
+        }
+        catch (Exception ex)
+        {
+            allOk = false;
+            results.Add(new { t.Name, ok = false, error = ex.Message });
+        }
+    }
+    return Results.Json(new { ok = allOk, refreshed = doRefresh, refreshOutput, results });
+});
 
 // ================================================================================================
 // Generic table browser -- covers every table loaded from D:\server-files (702) and the real client's
@@ -1861,3 +2146,23 @@ record EditRevertRequest(string EntityType, string KeyJson, string Attr);
 record FieldTypeInfo(string Kind, string[]? Options, string? RefTable);
 record ReverseRefEntry(string SourceTable, string Attr, int Repeat, bool Required);
 record SchemaGraph(Dictionary<string, Dictionary<string, FieldTypeInfo>> Tables, Dictionary<string, List<ReverseRefEntry>> ReverseRefs);
+class GuiSettingsData
+{
+    public List<DeployTarget> ServerDeployTargets { get; set; } = new();
+    public string? GameXmlDatPath { get; set; }
+    public string? GameLocalDatPath { get; set; }
+}
+class DeployTarget
+{
+    public string Name { get; set; } = "";
+    public string Path { get; set; } = "";
+}
+class ServerDeployLogEntry
+{
+    public string At { get; set; } = "";
+    public string Target { get; set; } = "";
+    public int Updated { get; set; }
+    public int Unchanged { get; set; }
+    public int Missing { get; set; }
+    public int Restored { get; set; }
+}

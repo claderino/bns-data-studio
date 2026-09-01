@@ -235,7 +235,7 @@ end
 if sql.size > 1
   sql << 'COMMIT;'
   tmp = File.join(DIR, 'targeted_wb.tmp.sql')
-  File.write(tmp, sql.join("\n"))
+  File.binwrite(tmp, sql.join("\n"))
   _out, err, st = Open3.capture3(DOTNET, LOADER, 'script', DB, tmp)
   abort "write-back failed: #{err[0, 300]}" unless st.success?
   puts handled.first(10)
@@ -312,7 +312,7 @@ types = (fam_edits.keys + zone_rows.map(&:first)) - unmapped.keys
 unless types.empty?
   tl = types.map { |t| "'#{t}'" }.join(',')
   reset = File.join(DIR, 'targeted_wb_reset.tmp.sql')
-  File.write(reset, "UPDATE unified_attr SET edited=0 WHERE entity_type IN (#{tl});\n")
+  File.binwrite(reset, "UPDATE unified_attr SET edited=0 WHERE entity_type IN (#{tl});\n")
   _o, _e, s = Open3.capture3(DOTNET, LOADER, 'script', DB, reset)
   abort 'flag reset failed' unless s.success?
 end

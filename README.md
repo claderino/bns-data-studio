@@ -58,3 +58,14 @@ them before the first run of a client rebuild, since the GUI shells out to their
    deployable `xml.dat` / `local.dat` (deterministic: same inputs → identical hashes).
 4. **Deploy to game** installs the pair into the game folder, keeping a one-time `.zcode-bak`
    of the pre-tooling originals (**Restore backup** rolls back).
+5. **Deploy server** refreshes the whole server working tree from the DB (`export-tree`) and
+   full-file-syncs it into every configured live daemon tree (`D:\service\...\GameData_GARENA.zip`
+   dirs) — overwriting only files that already exist there, keeping a one-time per-tree
+   `.zcode-bak.zip` of each file's pre-tooling content (**Restore** per tree rolls back).
+   Restart the daemons afterwards to pick up changes.
+
+Deploy destinations are web-configurable: dashboard → *Server push & deploy* → **⚙ Targets**
+(stored in `gui-settings.json` next to the DB; also overrides the game-install dat paths for
+Deploy-to-game). Defaults are the three full gamedaemon trees only — projection daemons
+(achievement/duelbot/arenalobby/craft/market/ranking) carry column subsets of the tables and are
+served by the write-back's surgical fan-out, so full-file copies there would clobber their subsets.

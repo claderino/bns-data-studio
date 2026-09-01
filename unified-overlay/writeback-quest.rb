@@ -12,7 +12,11 @@ DB = ARGV[0] || 'D:/bnsfindings/scratch/bns-data.sqlite'
 LOADER = File.expand_path('../bns-xml-loader/bin/Release/net10.0/bns-xml-loader.dll', File.dirname(__FILE__))
 DOTNET = 'C:/RE/dotnet10sdk/dotnet.exe'
 ENV['DOTNET_ROOT'] ||= 'C:/RE/dotnet10sdk'
-SERVER_DIR = 'D:/server-files - Copy/quest'
+# GUI-owned server working tree (matches AppConfig.ServerWorkingTree) -- quest surgery edits files
+# HERE so the tree /api/deploy-server syncs into the live daemons carries them (the live daemon
+# copies still get them immediately via the fan-out below). D:\server-files - Copy is a frozen
+# reference copy now, not a write target.
+SERVER_DIR = 'D:/bnsfindings/scratch/gui-workingtree/server-files/quest'
 # GUI-owned unpacked xml.dat tree (client-dat\, matches AppConfig.ClientQuestSourceRoot) -- quest
 # surgery edits files HERE and /api/build-client's reseed carries them into the template. The
 # game folder's own unpacked trees are gone by design; only Deploy touches the install.
@@ -151,12 +155,15 @@ end
 
 sql << 'COMMIT;'
 tmp = File.join(File.dirname(__FILE__), 'quest_wb.tmp.sql')
-File.write(tmp, sql.join("\n") + "\n")
+# binwrite, NOT File.write: text mode translates \n -> \r\n on Windows, and the SQL literals here
+# inline whole XML blobs -- CRLF content became \r\r\n inside every quest blob written this way
+# (found 2026-09-01; questdata.947/1001/101 blobs repaired in the DB afterwards).
+File.binwrite(tmp, sql.join("\n") + "\n")
 _out, err, st = Open3.capture3(DOTNET, LOADER, 'script', DB, tmp)
 abort "write-back script failed: #{err[0, 300]}" unless st.success?
 # reset quest edit flags (script mode -- query mode expects a result set)
 reset = File.join(File.dirname(__FILE__), 'quest_wb_reset.tmp.sql')
-File.write(reset, "UPDATE unified_attr SET edited=0 WHERE entity_type IN ('quest','quest_mission');\n")
+File.binwrite(reset, "UPDATE unified_attr SET edited=0 WHERE entity_type IN ('quest','quest_mission');\n")
 _out2, err2, st2 = Open3.capture3(DOTNET, LOADER, 'script', DB, reset)
 abort "flag reset failed: #{err2[0, 300]}" unless st2.success?
 puts 'quest write-back complete.'

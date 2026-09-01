@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>BnS Data Studio</title>
-<link rel="stylesheet" href="styles.css?v=10">
+<link rel="stylesheet" href="styles.css?v=11">
 </head>
 <body>
 <div id="app">
@@ -26,6 +26,7 @@
         Write back <span class="badge badge-inbtn" id="wb-pending-count" hidden>0</span>
       </button>
       <button class="btn" onclick="pushServer()" title="Export the 5 item families' server tables into the D:\server-files working copy">Push server</button>
+      <button class="btn" onclick="deployServer()" title="Refresh the server tree from the database and sync it into every live D:\service target">Deploy server</button>
       <button class="btn" onclick="rebuildClient()" title="Rebuild datafile.bin/localfile.bin + repack xml.dat/local.dat">Rebuild client</button>
       <button class="btn" id="btn-deploy" onclick="deployClient()" title="Install the built xml.dat/local.dat into the game folder (backs up the current pair once)">Deploy to game</button>
     </div>
@@ -47,6 +48,6 @@
   <div id="toasts" class="toasts"></div>
   <div id="modal-root"></div>
 </div>
-<script src="app.js?v=10"></script>
+<script src="app.js?v=11"></script>
 </body>
 </html>

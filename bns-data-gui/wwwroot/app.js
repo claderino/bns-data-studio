@@ -116,6 +116,7 @@ async function renderDashboardView() {
   const hist = await API.get("/api/edithistory?limit=8");
   const topConf = (await API.get("/api/conflict-summary")).slice(0, 6);
   const bs = await API.get("/api/client-build-status").catch(() => null);
+  const sd = await API.get("/api/server-deploy-status").catch(() => null);
   $("#main").innerHTML = `
     <h2 style="margin:0 0 18px">Dashboard</h2>
     <div class="stat-grid">
@@ -168,6 +169,29 @@ async function renderDashboardView() {
         </tr>`).join("")}
       </tbody></table>
       <div class="faint" style="padding:8px 12px">Deploy installs dat-template's xml.dat + local.dat into the game folder; the first deploy keeps a .zcode-bak of whatever was there.</div>
+    </div>` : ""}
+    ${sd && sd.ok ? `
+    <div class="card" style="margin-top:16px">
+      <div class="card-head">Server push &amp; deploy
+        <span>
+          <button class="btn btn-sm" onclick="openDeploySettings()" title="Configure deploy target paths">⚙ Targets</button>
+          <button class="btn btn-sm btn-primary" onclick="deployServer()" title="Refresh the server working tree from the database, then sync every live tree">Export &amp; deploy</button>
+        </span>
+      </div>
+      <table class="grid"><tbody>
+        ${sd.targets.map((t) => `<tr>
+          <td class="mono" style="width:120px">${esc(t.name)}</td>
+          <td class="mono truncate dim" title="${esc(t.path)}">${esc(t.path)}</td>
+          <td class="faint" style="width:150px">${t.lastDeployAt ? `deployed ${esc(t.lastDeployAt)} (${(t.lastDeployUpdated ?? 0).toLocaleString()} files)` : "never deployed"}</td>
+          <td style="text-align:right;width:150px">${
+            !t.exists ? `<span class="badge badge-warn">missing</span>` :
+            t.differCount ? `<span class="badge badge-warn" title="${esc((t.differSample || []).join("\n"))}">${t.differCount.toLocaleString()} differ (${esc(t.scan)})</span>` :
+            `<span class="badge badge-ok" title="by ${esc(t.scan)} compare">in sync</span>`
+          }</td>
+          <td style="text-align:right;width:80px">${t.backupExists ? `<button class="btn btn-sm" onclick="restoreServerTarget('${esc(t.name)}')" title="Restore this tree's pre-tooling backup">Restore</button>` : ""}</td>
+        </tr>`).join("")}
+      </tbody></table>
+      <div class="faint" style="padding:8px 12px">Export &amp; deploy refreshes the working tree (${(sd.source.fileCount || 0).toLocaleString()} XMLs) from the database, then overwrites matching files in every live tree (never adds/removes). Projection daemons keep their column subsets via the write-back fan-out. Restart the daemons to pick up changes.</div>
     </div>` : ""}`;
 }
 
@@ -683,9 +707,91 @@ async function restoreClientBackup() {
   try {
     const r = await API.send("POST", "/api/deploy-client?action=restore");
     const lines = (r.results || []).map((x) => `${x.name}: ${x.ok ? (x.detail || "ok") : (x.error || "failed")}`).join("\n");
+    toast("Backup restored", lines, r.ok ? "ok" : "err", 8000);
+    if (state.view === "dashboard") renderDashboardView();
+  } catch (e) { toast("Restore failed", e.message, "err"); }
+}
+
+/* ---------------- server deploy (edit-once loop, live D:\service trees) ---------------- */
+async function deployServer() {
+  if (!confirm("Deploy the server tree into every configured live target?\n\nRefreshes the working tree from the database first, then overwrites matching XMLs in each live tree (a one-time .zcode-bak.zip keeps each file's pre-tooling content). Restart the daemons afterwards so they pick up the changes.")) return;
+  toast("Deploying server…", "export-tree refresh, then syncing live trees — the first deploy hashes ~500 MB per tree and can take several minutes", "warn", 6000);
+  try {
+    const r = await API.send("POST", "/api/deploy-server");
+    const lines = (r.results || []).map((x) => `${x.name}: ${x.ok ? `${(x.updated || 0).toLocaleString()} updated, ${(x.unchanged || 0).toLocaleString()} already in sync${x.missing ? `, ${x.missing.toLocaleString()} not present there` : ""}` : (x.error || "failed")}`).join("\n");
+    toast(r.ok ? "Server deployed" : "Deploy failed", lines, r.ok ? "ok" : "err", 12000);
+    if (state.view === "dashboard") renderDashboardView();
+  } catch (e) { toast("Deploy failed", e.message, "err"); }
+}
+
+async function restoreServerTarget(name) {
+  if (!confirm(`Restore "${name}" from its .zcode-bak.zip?\n\nPuts back the pre-tooling content of every file this tool replaced in that tree (does not remove files added since).`)) return;
+  try {
+    const r = await API.send("POST", `/api/deploy-server?action=restore&target=${encodeURIComponent(name)}`);
+    const lines = (r.results || []).map((x) => `${x.name}: ${x.ok ? `${(x.restored || 0).toLocaleString()} files restored` : (x.error || "failed")}`).join("\n");
     toast(r.ok ? "Backup restored" : "Restore failed", lines, r.ok ? "ok" : "err", 8000);
     if (state.view === "dashboard") renderDashboardView();
   } catch (e) { toast("Restore failed", e.message, "err"); }
+}
+
+async function openDeploySettings() {
+  const s = await API.get("/api/settings");
+  const rows = (s.serverDeployTargets || []).map((t) => `
+    <div class="ds-row" style="display:flex;gap:6px;margin:4px 0">
+      <input class="ds-name" value="${esc(t.name || "")}" style="width:150px" placeholder="name">
+      <input class="ds-path" value="${esc(t.path || "")}" style="flex:1" placeholder="D:\\service\\DaemonName\\data\\GameData_GARENA.zip">
+      <button class="btn btn-sm" onclick="this.parentNode.remove()" title="Remove this target">✕</button>
+    </div>`).join("");
+  const ov = document.createElement("div");
+  ov.id = "deploy-settings-overlay";
+  ov.style.cssText = "position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:200;display:flex;align-items:center;justify-content:center";
+  ov.addEventListener("click", (e) => { if (e.target === ov) ov.remove(); });
+  ov.innerHTML = `
+    <div class="card" style="width:680px;max-height:82vh;overflow:auto;padding:16px" onclick="event.stopPropagation()">
+      <div class="card-head">Deploy targets</div>
+      <div class="sub" style="margin-bottom:8px">Live server trees that "Export &amp; deploy" syncs into (full-file overwrite of XMLs that already exist there). Defaults are the three gamedaemon trees — projection daemons (achievement, duelbot, arenalobby, craft, market, ranking) carry column subsets and are served by the write-back fan-out, so adding them here is usually wrong.</div>
+      <div id="ds-rows">${rows}</div>
+      <button class="btn btn-sm" onclick="addDeployTargetRow()">+ add target</button>
+      <div class="card-head" style="margin-top:16px">Game install (client deploy)</div>
+      <div style="display:flex;gap:6px;margin:4px 0;align-items:center"><span class="mono" style="width:90px">xml.dat</span><input id="ds-xmldat" value="${esc(s.gameXmlDatOverride || "")}" style="flex:1" placeholder="${esc(s.gameXmlDatDefault || "")}"></div>
+      <div style="display:flex;gap:6px;margin:4px 0;align-items:center"><span class="mono" style="width:90px">local.dat</span><input id="ds-localdat" value="${esc(s.gameLocalDatOverride || "")}" style="flex:1" placeholder="${esc(s.gameLocalDatDefault || "")}"></div>
+      <div class="faint" style="margin:4px 0 0">Leave blank to use the default (shown as placeholder). Stored in <span class="mono">${esc(s.settingsPath)}</span></div>
+      <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:14px">
+        <button class="btn" onclick="document.getElementById('deploy-settings-overlay').remove()">Cancel</button>
+        <button class="btn btn-primary" onclick="saveDeploySettings()">Save</button>
+      </div>
+    </div>`;
+  document.body.appendChild(ov);
+}
+
+function addDeployTargetRow() {
+  const div = document.createElement("div");
+  div.className = "ds-row";
+  div.style.cssText = "display:flex;gap:6px;margin:4px 0";
+  div.innerHTML = `
+    <input class="ds-name" value="" style="width:150px" placeholder="name">
+    <input class="ds-path" value="" style="flex:1" placeholder="D:\\service\\DaemonName\\data\\GameData_GARENA.zip">
+    <button class="btn btn-sm" onclick="this.parentNode.remove()" title="Remove this target">✕</button>`;
+  document.getElementById("ds-rows").appendChild(div);
+}
+
+async function saveDeploySettings() {
+  const targets = [...document.querySelectorAll("#ds-rows .ds-row")].map((r) => ({
+    name: r.querySelector(".ds-name").value.trim(),
+    path: r.querySelector(".ds-path").value.trim(),
+  })).filter((t) => t.name || t.path);
+  const body = {
+    serverDeployTargets: targets,
+    gameXmlDatPath: document.getElementById("ds-xmldat").value.trim() || null,
+    gameLocalDatPath: document.getElementById("ds-localdat").value.trim() || null,
+  };
+  try {
+    const r = await API.send("PUT", "/api/settings", body);
+    if (!r.ok) { toast("Settings not saved", r.error || "invalid input", "err"); return; }
+    document.getElementById("deploy-settings-overlay")?.remove();
+    toast("Settings saved", `${body.serverDeployTargets.length} server target(s)`, "ok");
+    if (state.view === "dashboard") renderDashboardView();
+  } catch (e) { toast("Save failed", e.message, "err"); }
 }
 
 /* ---------------- raw tables (compact generic browser) ---------------- */
