@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+    <PropertyGroup>
+        <OutputType>Exe</OutputType>
+        <TargetFramework>net6.0</TargetFramework>
+        <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+        <Nullable>disable</Nullable>
+        <InvariantGlobalization>false</InvariantGlobalization>
+    </PropertyGroup>
+
+    <ItemGroup>
+        <!-- BnsBinTool.Core is its own project, compiled separately via the ProjectReference below.
+             Without this exclusion, the SDK's default recursive glob also compiles its .cs files directly
+             into THIS assembly, producing duplicate/ambiguous type definitions against the referenced one. -->
+        <Compile Remove="BnsBinTool.Core\**\*.cs" />
+        <Compile Remove="BnsBinTool.Core\obj\**\*.cs" />
+        <Compile Remove="BnsBinTool.Core\bin\**\*.cs" />
+    </ItemGroup>
+
+    <ItemGroup>
+        <ProjectReference Include="BnsBinTool.Core\BnsBinTool.Core.csproj" />
+    </ItemGroup>
+
+</Project>

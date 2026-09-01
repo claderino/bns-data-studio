@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BnS Data Studio</title>
+<link rel="stylesheet" href="styles.css?v=10">
+</head>
+<body>
+<div id="app">
+  <header class="topbar">
+    <div class="brand" onclick="nav('dashboard')">
+      <span class="brand-mark">BnS</span>
+      <span class="brand-name">Data Studio</span>
+    </div>
+    <nav class="topnav">
+      <a href="#/dashboard" data-nav="dashboard">Dashboard</a>
+      <a href="#/data" data-nav="data">Data</a>
+      <a href="#/conflicts" data-nav="conflicts">Conflicts <span id="nav-conflicts-badge" class="badge badge-warn" hidden></span></a>
+      <a href="#/history" data-nav="history">History</a>
+      <a href="#/tables" data-nav="tables">Raw tables</a>
+    </nav>
+    <div class="topbar-actions">
+      <button class="btn btn-primary" id="btn-writeback" onclick="runWriteback()" title="Push pending unified edits into every client + server copy">
+        <span class="pulse" id="wb-pending-dot" hidden></span>
+        Write back <span class="badge badge-inbtn" id="wb-pending-count" hidden>0</span>
+      </button>
+      <button class="btn" onclick="pushServer()" title="Export the 5 item families' server tables into the D:\server-files working copy">Push server</button>
+      <button class="btn" onclick="rebuildClient()" title="Rebuild datafile.bin/localfile.bin + repack xml.dat/local.dat">Rebuild client</button>
+      <button class="btn" id="btn-deploy" onclick="deployClient()" title="Install the built xml.dat/local.dat into the game folder (backs up the current pair once)">Deploy to game</button>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside class="sidebar" id="sidebar">
+      <div class="sidebar-search">
+        <input id="family-filter" type="search" placeholder="Filter families…" oninput="renderSidebar()">
+      </div>
+      <div id="family-list" class="family-list"></div>
+    </aside>
+
+    <main class="main" id="main">
+      <!-- views render here -->
+    </main>
+  </div>
+
+  <div id="toasts" class="toasts"></div>
+  <div id="modal-root"></div>
+</div>
+<script src="app.js?v=10"></script>
+</body>
+</html>

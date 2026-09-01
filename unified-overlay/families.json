@@ -1,0 +1,623 @@
+[
+  {
+    "key_cols": [
+      "id",
+      "level"
+    ],
+    "client": [
+      "client_item_weapon"
+    ],
+    "server": [
+      "server_weapondata_live",
+      "server_weapondata_default"
+    ],
+    "entity_type": "weapon"
+  },
+  {
+    "key_cols": [
+      "id",
+      "level"
+    ],
+    "client": [
+      "client_item_accessory",
+      "config_accessorydata_default"
+    ],
+    "server": [
+      "server_accessorydata_live"
+    ],
+    "entity_type": "accessory"
+  },
+  {
+    "key_cols": [
+      "id",
+      "level"
+    ],
+    "client": [
+      "client_item_gem"
+    ],
+    "server": [
+      "server_gemdata_default"
+    ],
+    "entity_type": "gem"
+  },
+  {
+    "key_cols": [
+      "id",
+      "level"
+    ],
+    "client": [
+      "client_item_costume"
+    ],
+    "server": [
+      "server_costumedata_live"
+    ],
+    "entity_type": "costume"
+  },
+  {
+    "key_cols": [
+      "id",
+      "level"
+    ],
+    "client": [
+      "client_item_grocery"
+    ],
+    "server": [
+      "server_grocerydata_live"
+    ],
+    "entity_type": "grocery"
+  },
+  {
+    "entity_type": "achievement",
+    "key_cols": [
+      "alias"
+    ],
+    "client": [
+      "client_achievement"
+    ],
+    "server": [
+      "server_achievementdata"
+    ]
+  },
+  {
+    "entity_type": "bossnpc",
+    "key_cols": [
+      "alias"
+    ],
+    "client": [
+      "client_bossnpc"
+    ],
+    "server": [
+      "server_bossnpcdata"
+    ]
+  },
+  {
+    "entity_type": "campfire",
+    "key_cols": [
+      "alias"
+    ],
+    "client": [
+      "client_campfire"
+    ],
+    "server": [
+      "server_campfiredata"
+    ]
+  },
+  {
+    "entity_type": "cave",
+    "key_cols": [
+      "id"
+    ],
+    "client": [
+      "client_cave"
+    ],
+    "server": [
+      "server_cavedata"
+    ]
+  },
+  {
+    "entity_type": "cave2",
+    "key_cols": [
+      "alias"
+    ],
+    "client": [
+      "client_cave2"
+    ],
+    "server": [
+      "server_cave2data"
+    ]
+  },
+  {
+    "entity_type": "cinematic",
+    "key_cols": [
+      "alias"
+    ],
+    "client": [
+      "client_cinematic"
+    ],
+    "server": [
+      "server_cinematicdata"
+    ]
+  },
+  {
+    "entity_type": "contributionreward",
+    "key_cols": [
+      "alias"
+    ],
+    "client": [
+      "client_contributionreward"
+    ],
+    "server": [
+      "server_contributionrewarddata"
+    ]
+  },
+  {
+    "entity_type": "duel",
+    "key_cols": [
+      "alias"
+    ],
+    "client": [
+      "client_duel"
+    ],
+    "server": [
+      "server_dueldata"
+    ]
+  },
+  {
+    "entity_type": "dungeon",
+    "key_cols": [
+      "id"
+    ],
+    "client": [
+      "client_dungeon"
+    ],
+    "server": [
+      "server_dungeondata"
+    ]
+  },
+  {
+    "entity_type": "faction",
+    "key_cols": [
+      "id"
+    ],
+    "client": [
+      "client_faction"
+    ],
+    "server": [
+      "server_factiondata"
+    ]
+  },
+  {
+    "entity_type": "fielditem",
+    "key_cols": [
+      "id"
+    ],
+    "client": [
+      "client_fielditem"
+    ],
+    "server": [
+      "server_fielditemdata"
+    ]
+  },
+  {
+    "entity_type": "interdungeonlist",
+    "key_cols": [
+      "id"
+    ],
+    "client": [
+      "client_interdungeonlist"
+    ],
+    "server": [
+      "server_interdungeonlistdata"
+    ]
+  },
+  {
+    "entity_type": "itemexchange",
+    "key_cols": [
+      "alias"
+    ],
+    "client": [
+      "client_itemexchange"
+    ],
+    "server": [
+      "server_itemexchangedata"
+    ]
+  },
+  {
+    "entity_type": "itemgrowth",
+    "key_cols": [
+      "id",
+      "level"
+    ],
+    "client": [
+      "client_itemgrowth"
+    ],
+    "server": [
+      "server_itemgrowthdata"
+    ]
+  },
+  {
+    "entity_type": "itemtransformrecipe",
+    "key_cols": [
+      "alias"
+    ],
+    "client": [
+      "client_itemtransformrecipe"
+    ],
+    "server": [
+      "server_itemtransformrecipedata"
+    ]
+  },
+  {
+    "entity_type": "itemusablerelation",
+    "key_cols": [
+      "alias"
+    ],
+    "client": [
+      "client_itemusablerelation"
+    ],
+    "server": [
+      "server_itemusablerelationdata"
+    ]
+  },
+  {
+    "entity_type": "jumpingcharacter",
+    "key_cols": [
+      "alias"
+    ],
+    "client": [
+      "client_jumpingcharacter"
+    ],
+    "server": [
+      "server_jumpingcharacterdata"
+    ]
+  },
+  {
+    "key_cols": [
+      "alias"
+    ],
+    "client": [
+      "client_npc"
+    ],
+    "server": [
+      "server_npcdata"
+    ],
+    "entity_type": "npc"
+  },
+  {
+    "entity_type": "partymatch",
+    "key_cols": [
+      "alias"
+    ],
+    "client": [
+      "client_partymatch"
+    ],
+    "server": [
+      "server_partymatchdata"
+    ]
+  },
+  {
+    "entity_type": "pc",
+    "key_cols": [
+      "id",
+      "level"
+    ],
+    "client": [
+      "client_pc"
+    ],
+    "server": [
+      "server_pcdata"
+    ]
+  },
+  {
+    "key_cols": [
+      "alias"
+    ],
+    "client": [
+      "client_pcskill3"
+    ],
+    "server": [
+      "server_pcskill3data"
+    ],
+    "entity_type": "pcskill3"
+  },
+  {
+    "entity_type": "questreward",
+    "key_cols": [
+      "id"
+    ],
+    "client": [
+      "client_questreward"
+    ],
+    "server": [
+      "server_questrewarddata"
+    ]
+  },
+  {
+    "entity_type": "randomstore",
+    "key_cols": [
+      "alias"
+    ],
+    "client": [
+      "client_randomstore"
+    ],
+    "server": [
+      "server_randomstoredata"
+    ]
+  },
+  {
+    "entity_type": "rankingreward",
+    "key_cols": [
+      "id"
+    ],
+    "client": [
+      "client_rankingreward"
+    ],
+    "server": [
+      "server_rankingrewarddata"
+    ]
+  },
+  {
+    "entity_type": "reward",
+    "key_cols": [
+      "id"
+    ],
+    "client": [
+      "client_reward"
+    ],
+    "server": [
+      "server_rewarddata_default"
+    ]
+  },
+  {
+    "entity_type": "skilldashattribute3",
+    "key_cols": [
+      "alias"
+    ],
+    "client": [
+      "client_skilldashattribute3"
+    ],
+    "server": [
+      "server_skilldashattribute3data"
+    ]
+  },
+  {
+    "entity_type": "skillresultcontroll3",
+    "key_cols": [
+      "alias"
+    ],
+    "client": [
+      "client_skillresultcontroll3"
+    ],
+    "server": [
+      "server_skillresultcontroll3data"
+    ]
+  },
+  {
+    "entity_type": "skilltargetfilter3",
+    "key_cols": [
+      "alias"
+    ],
+    "client": [
+      "client_skilltargetfilter3"
+    ],
+    "server": [
+      "server_skilltargetfilter3data"
+    ]
+  },
+  {
+    "entity_type": "soulmask",
+    "key_cols": [
+      "alias"
+    ],
+    "client": [
+      "client_soulmask"
+    ],
+    "server": [
+      "server_soulmaskdata"
+    ]
+  },
+  {
+    "entity_type": "store",
+    "key_cols": [
+      "id"
+    ],
+    "client": [
+      "client_store"
+    ],
+    "server": [
+      "server_storedata"
+    ]
+  },
+  {
+    "entity_type": "store2",
+    "key_cols": [
+      "id"
+    ],
+    "client": [
+      "client_store2"
+    ],
+    "server": [
+      "server_store2data"
+    ]
+  },
+  {
+    "entity_type": "summoned",
+    "key_cols": [
+      "id"
+    ],
+    "client": [
+      "client_summoned"
+    ],
+    "server": [
+      "server_summoneddata"
+    ]
+  },
+  {
+    "entity_type": "summonedbeautyshop",
+    "key_cols": [
+      "alias"
+    ],
+    "client": [
+      "client_summonedbeautyshop"
+    ],
+    "server": [
+      "server_summonedbeautyshopdata"
+    ]
+  },
+  {
+    "entity_type": "summoneddesignerpreset",
+    "key_cols": [
+      "alias"
+    ],
+    "client": [
+      "client_summoneddesignerpreset"
+    ],
+    "server": [
+      "server_summoneddesignerpresetdata"
+    ]
+  },
+  {
+    "entity_type": "summonedpreset",
+    "key_cols": [
+      "alias"
+    ],
+    "client": [
+      "client_summonedpreset"
+    ],
+    "server": [
+      "server_summonedpresetdata"
+    ]
+  },
+  {
+    "entity_type": "survey",
+    "key_cols": [
+      "id",
+      "level"
+    ],
+    "client": [
+      "client_survey"
+    ],
+    "server": [
+      "server_surveydata"
+    ]
+  },
+  {
+    "entity_type": "teleport",
+    "key_cols": [
+      "id"
+    ],
+    "client": [
+      "client_teleport"
+    ],
+    "server": [
+      "server_teleportdata"
+    ]
+  },
+  {
+    "entity_type": "weeklytimetable",
+    "key_cols": [
+      "alias"
+    ],
+    "client": [
+      "client_weeklytimetable"
+    ],
+    "server": [
+      "server_weeklytimetabledata"
+    ]
+  },
+  {
+    "entity_type": "zoneconvoy",
+    "key_cols": [
+      "alias"
+    ],
+    "client": [
+      "client_zoneconvoy"
+    ],
+    "server": [
+      "server_zoneconvoydata"
+    ]
+  },
+  {
+    "entity_type": "zoneenv2spawn",
+    "key_cols": [
+      "alias"
+    ],
+    "client": [
+      "client_zoneenv2spawn"
+    ],
+    "server": [
+      "server_zoneenv2spawndata"
+    ]
+  },
+  {
+    "key_cols": [
+      "alias"
+    ],
+    "client": [
+      "client_skill3_active_skill",
+      "client_skill3_passive_skill",
+      "client_skill3_action"
+    ],
+    "server": [
+      "server_skill3data_assassin",
+      "server_skill3data_blademaster",
+      "server_skill3data_common",
+      "server_skill3data_destroyer",
+      "server_skill3data_forcemaster",
+      "server_skill3data_gadget",
+      "server_skill3data_item",
+      "server_skill3data_kungfufighter",
+      "server_skill3data_npc",
+      "server_skill3data_npc2",
+      "server_skill3data_npc2_beopgiplant",
+      "server_skill3data_npc2_buyudong",
+      "server_skill3data_npc2_cheonsangbunji",
+      "server_skill3data_npc2_eastchunggakjibua",
+      "server_skill3data_npc2_eastchunggakjibub",
+      "server_skill3data_npc2_event",
+      "server_skill3data_npc2_heasangmudom",
+      "server_skill3data_npc2_heukryonggyo",
+      "server_skill3data_npc2_hookcanyon",
+      "server_skill3data_npc2_islandofoutlaws",
+      "server_skill3data_npc2_jukpaewangraid",
+      "server_skill3data_npc2_labyrinth",
+      "server_skill3data_npc2_palaceofsnow",
+      "server_skill3data_npc2_raid",
+      "server_skill3data_npc2_secrethall",
+      "server_skill3data_npc2_soulnpc",
+      "server_skill3data_npc2_southchunggakjibu",
+      "server_skill3data_npc2_templeofstorm",
+      "server_skill3data_npc2_treevill",
+      "server_skill3data_npc2_vortextemple",
+      "server_skill3data_npc2_wavesofnightmare",
+      "server_skill3data_npc2_windplainofnight",
+      "server_skill3data_npc2_yeticave",
+      "server_skill3data_npc_assassin",
+      "server_skill3data_npc_blademaster",
+      "server_skill3data_npc_destroyer",
+      "server_skill3data_npc_forcemaster",
+      "server_skill3data_npc_kungfufighter",
+      "server_skill3data_npc_shooter",
+      "server_skill3data_npc_summoner",
+      "server_skill3data_npc_warlock",
+      "server_skill3data_quest",
+      "server_skill3data_soulfighter",
+      "server_skill3data_summoner",
+      "server_skill3data_swordmaster",
+      "server_skill3data_warlock"
+    ],
+    "entity_type": "skill3"
+  },
+  {
+    "key_cols": [
+      "stance-type"
+    ],
+    "client": [
+      "client_stance"
+    ],
+    "server": [
+      "server_stancedata"
+    ],
+    "entity_type": "stance"
+  }
+]

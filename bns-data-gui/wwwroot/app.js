@@ -1,0 +1,765 @@
+/* BnS Data Studio — unified overlay frontend (vanilla JS SPA) */
+"use strict";
+
+const API = {
+  async get(path) {
+    const r = await fetch(path);
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || r.statusText);
+    return r.json();
+  },
+  async send(method, path, body) {
+    const r = await fetch(path, {
+      method, headers: { "Content-Type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(data.error || r.statusText);
+    return data;
+  },
+};
+
+const state = {
+  overview: null,          // /api/overview result
+  family: null,            // selected entity_type
+  search: "",
+  presentFilter: "",
+  page: 0,
+  entities: null,          // current list result
+  entity: null,            // current detail (drawer)
+  edits: {},               // staged edits in the drawer: attr -> value
+  view: "dashboard",
+  conflictFilter: null,    // {type, attr}
+};
+
+const FAMILY_GROUPS = [
+  ["Items", ["weapon", "accessory", "gem", "costume", "grocery"]],
+  ["Combat & Skills", ["skill3", "pcskill3", "stance", "skilldashattribute3", "skillresultcontroll3", "skilltargetfilter3", "skillattributerule", "soulmask"]],
+  ["Quests", ["quest", "quest_mission", "questreward"]],
+  ["Creatures", ["npc", "bossnpc", "summoned", "summonedpreset"]],
+  ["Zones & World", ["zone", "zone-area", "zone-basecamp", "zone-campfire", "zoneenv2spawn", "zoneconvoy", "fielditem", "teleport", "dungeon", "cave", "cave2", "campfire"]],
+  ["Economy", ["store", "store2", "itemexchange", "itemgrowth", "itemtransformrecipe", "itemusablerelation", "randomstore", "reward", "rankingreward", "rankingrewardgroup"]],
+  ["Progression", ["achievement", "pc", "level", "partymatch", "faction", "gradebenefits"]],
+  ["Other", []], // filled dynamically with the rest
+];
+
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const $ = (sel) => document.querySelector(sel);
+
+function toast(title, body = "", kind = "ok", ms = 4200) {
+  const el = document.createElement("div");
+  el.className = `toast ${kind}`;
+  el.innerHTML = `<div class="t-title">${esc(title)}</div>${body ? `<div class="t-body">${esc(body)}</div>` : ""}`;
+  $("#toasts").appendChild(el);
+  setTimeout(() => el.remove(), ms);
+}
+
+/* ---------------- routing ---------------- */
+function nav(view, arg) { location.hash = arg ? `#/${view}/${encodeURIComponent(arg)}` : `#/${view}`; }
+
+async function route() {
+  const parts = location.hash.replace(/^#\//, "").split("/").map(decodeURIComponent);
+  const view = parts[0] || "dashboard";
+  state.view = view;
+  document.querySelectorAll(".topnav a").forEach((a) => a.classList.toggle("active", a.dataset.nav === view));
+  if (view === "data") {
+    if (parts[1] && parts[1] !== state.family) { state.family = parts[1]; state.page = 0; state.entities = null; }
+    if (!state.family && state.overview?.families?.length) { state.family = state.overview.families[0].entity_type; }
+    await renderDataView();
+  } else if (view === "conflicts") { await renderConflictsView(); }
+  else if (view === "history") { await renderHistoryView(); }
+  else if (view === "tables") { renderTablesView(); }
+  else { await renderDashboardView(); }
+}
+window.addEventListener("hashchange", route);
+
+/* ---------------- overview / sidebar ---------------- */
+async function refreshOverview() {
+  state.overview = await API.get("/api/overview");
+  renderSidebar();
+  const pending = state.overview.totalPending;
+  $("#wb-pending-count").textContent = pending;
+  $("#wb-pending-count").hidden = pending === 0;
+  $("#wb-pending-dot").hidden = pending === 0;
+  const cf = state.overview.totalConflicts;
+  const cb = $("#nav-conflicts-badge");
+  cb.textContent = cf > 999 ? "999+" : cf;
+  cb.hidden = cf === 0;
+}
+
+function renderSidebar() {
+  const fams = state.overview?.families || [];
+  const q = ($("#family-filter")?.value || "").toLowerCase();
+  const byName = Object.fromEntries(fams.map((f) => [f.entity_type, f]));
+  const listed = new Set();
+  let html = "";
+  for (const [group, names] of FAMILY_GROUPS) {
+    const members = [];
+    for (const n of names) if (byName[n]) { members.push(byName[n]); listed.add(n); }
+    const extras = group === "Other" ? fams.filter((f) => !listed.has(f.entity_type)) : [];
+    const all = [...members, ...extras].filter((f) => !q || f.entity_type.includes(q));
+    if (!all.length) continue;
+    html += `<div class="family-group">${esc(group)}</div>`;
+    for (const f of all) {
+      const active = state.family === f.entity_type && state.view === "data" ? " active" : "";
+      html += `<div class="family-item${active}" onclick="nav('data','${esc(f.entity_type)}')">
+        <span>${esc(f.entity_type)}</span>
+        <span><span class="cnt">${f.entities.toLocaleString()}</span>${f.pending ? `<span class="pend">${f.pending}</span>` : ""}</span>
+      </div>`;
+    }
+  }
+  $("#family-list").innerHTML = html || `<div class="empty" style="padding:20px">no match</div>`;
+}
+
+/* ---------------- dashboard ---------------- */
+async function renderDashboardView() {
+  const o = state.overview || (await refreshOverview(), state.overview);
+  const hist = await API.get("/api/edithistory?limit=8");
+  const topConf = (await API.get("/api/conflict-summary")).slice(0, 6);
+  const bs = await API.get("/api/client-build-status").catch(() => null);
+  $("#main").innerHTML = `
+    <h2 style="margin:0 0 18px">Dashboard</h2>
+    <div class="stat-grid">
+      <div class="stat-card"><div class="val">${o.families.length}</div><div class="lbl">Entity families</div></div>
+      <div class="stat-card"><div class="val">${o.totalEntities.toLocaleString()}</div><div class="lbl">Joined entities</div></div>
+      <div class="stat-card"><div class="val" style="color:${o.totalPending ? "var(--amber)" : "var(--green)"}">${o.totalPending.toLocaleString()}</div><div class="lbl">Pending edits</div></div>
+      <div class="stat-card"><div class="val" style="color:var(--amber)">${o.totalConflicts.toLocaleString()}</div><div class="lbl">Client / server conflicts</div></div>
+    </div>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:16px">
+      <div class="card">
+        <div class="card-head">Recent edits
+          <button class="btn btn-sm" onclick="nav('history')">View all</button></div>
+        <table class="grid"><tbody>
+          ${hist.length ? hist.map((h) => `<tr onclick="openEntity('${esc(h.entity_type)}','${esc(h.key_json)}')">
+            <td class="dim" style="width:110px">${esc(h.entity_type)}</td>
+            <td class="mono truncate">${esc(h.attr)}</td>
+            <td class="mono truncate dim">${esc(h.old_value ?? "")} → ${esc(h.new_value ?? "")}</td>
+            <td class="faint" style="width:80px">${esc(h.at)}</td></tr>`).join("")
+          : `<tr><td class="empty">No edits yet — open the Data tab and fix something.</td></tr>`}
+        </tbody></table>
+      </div>
+      <div class="card">
+        <div class="card-head">Top conflict attributes
+          <button class="btn btn-sm" onclick="nav('conflicts')">Triage</button></div>
+        <table class="grid"><tbody>
+          ${topConf.map((c) => `<tr onclick="conflictDrill('${esc(c.entity_type)}','${esc(c.attr)}')">
+            <td class="dim" style="width:110px">${esc(c.entity_type)}</td>
+            <td class="mono truncate">${esc(c.attr)}</td>
+            <td style="text-align:right"><span class="badge badge-warn">${c.conflicts.toLocaleString()}</span></td></tr>`).join("")
+          || `<tr><td class="empty">No conflicts.</td></tr>`}
+        </tbody></table>
+      </div>
+    </div>
+    ${bs ? `
+    <div class="card" style="margin-top:16px">
+      <div class="card-head">Client build &amp; deploy
+        <span>
+          <button class="btn btn-sm" onclick="rebuildClient()">Rebuild</button>
+          <button class="btn btn-sm btn-primary" onclick="deployClient()">Deploy to game</button>
+          ${bs.items.some((i) => i.backupExists) ? `<button class="btn btn-sm" onclick="restoreClientBackup()" title="Put the pre-tooling originals back">Restore backup</button>` : ""}
+        </span>
+      </div>
+      <table class="grid"><tbody>
+        ${bs.items.map((i) => `<tr>
+          <td class="mono" style="width:90px">${esc(i.name)}</td>
+          <td>${i.builtSize ? `${(i.builtSize / 1048576).toFixed(1)} MB · built ${esc(i.builtAt)}` : `<span class="empty">not built yet</span>`}</td>
+          <td style="text-align:right">${i.installed
+            ? `<span class="badge badge-ok">installed in game</span>`
+            : `<span class="badge badge-warn">game folder has a different copy</span>`}</td>
+        </tr>`).join("")}
+      </tbody></table>
+      <div class="faint" style="padding:8px 12px">Deploy installs dat-template's xml.dat + local.dat into the game folder; the first deploy keeps a .zcode-bak of whatever was there.</div>
+    </div>` : ""}`;
+}
+
+/* ---------------- data browser ---------------- */
+let dataShellFamily = null; // family the current toolbar shell was built for
+let entityReqSeq = 0;       // monotonic: stale fetches resolving late are dropped
+
+async function renderDataView() {
+  if (!state.family) {
+    dataShellFamily = null;
+    $("#main").innerHTML = `<div class="empty"><div class="big">🗂️</div>Pick a family from the sidebar.</div>`;
+    return;
+  }
+  // The toolbar (search input included) is built once per family and never re-rendered while
+  // typing -- re-rendering it destroyed the input mid-keystroke and stole focus. Only the
+  // count, rows and pager below update (renderEntityRows).
+  if (dataShellFamily !== state.family) {
+    dataShellFamily = state.family;
+    $("#main").innerHTML = `
+    <div class="toolbar">
+      <h2>${esc(state.family)} <span class="faint" style="font-size:13px;font-weight:400" id="entity-count">&nbsp;</span></h2>
+      <div class="search-wrap">
+        <input type="search" id="entity-search" placeholder="Search name / alias / id, or attr filters like price:2500 (press /)" value="${esc(state.search)}"
+          oninput="onSearchInput(this)" onkeydown="onSearchKey(event)" onblur="attrSuggestBlur()">
+        <div id="attr-suggest" class="attr-suggest" hidden></div>
+      </div>
+      <select onchange="state.presentFilter=this.value;state.page=0;renderEntityRows()">
+        <option value="">Both sides</option>
+        <option value="both" ${state.presentFilter === "both" ? "selected" : ""}>Present on both</option>
+        <option value="server" ${state.presentFilter === "server" ? "selected" : ""}>Server only</option>
+      </select>
+    </div>
+    <div class="search-hint">attr filters: <span class="mono">price:2500</span> &middot; <span class="mono">attack-power&gt;=10</span> &middot; <span class="mono">name2~dragon</span> &middot; <span class="mono">max-hp&lt;50</span> &middot; <span class="mono">grade!=Normal</span> &nbsp;&mdash;&nbsp; space = AND, matches client or server value</div>
+    <div class="card">
+      <div style="max-height:calc(100vh - 210px);overflow:auto">
+      <table class="grid">
+        <thead><tr><th class="icon-cell"></th><th>Name</th><th>Alias</th><th>Key</th><th>Status</th></tr></thead>
+        <tbody id="entity-rows"><tr><td colspan="5" class="empty">Loading…</td></tr></tbody>
+      </table></div>
+    </div>
+    <div class="pager" id="entity-pager"></div>`;
+  }
+  renderEntityRows();
+  renderSidebar();
+}
+
+async function renderEntityRows() {
+  const seq = ++entityReqSeq;
+  const limit = 100;
+  const params = new URLSearchParams({ type: state.family, offset: state.page * limit, limit });
+  if (state.search) params.set("search", state.search);
+  if (state.presentFilter) params.set("present", state.presentFilter);
+  let data;
+  try {
+    data = await API.get(`/api/entities?${params}`);
+  } catch (err) {
+    data = { total: 0, entities: [] };
+    toast("Search error", err.message, "err");
+  }
+  if (seq !== entityReqSeq || dataShellFamily !== state.family) return; // superseded by a newer request
+  state.entities = data;
+  const rows = data.entities;
+  const pages = Math.ceil(data.total / limit);
+  const f = state.overview?.families.find((x) => x.entity_type === state.family);
+  const count = document.getElementById("entity-count");
+  if (count) count.textContent = `${data.total.toLocaleString()} entities · key: ${f?.key_cols || ""}`;
+  const tb = document.getElementById("entity-rows");
+  if (tb) tb.innerHTML = rows.map((e) => `<tr onclick="openEntity('${esc(state.family)}','${esc(e.key_json)}')">
+    <td class="icon-cell">${e.icon
+      ? `<img loading="lazy" src="/api/icon?name=${encodeURIComponent(e.icon)}" onerror="this.outerHTML='<div class=&quot;icon-ph&quot;>📦</div>'">`
+      : `<div class="icon-ph">${familyEmoji(state.family)}</div>`}</td>
+    <td class="truncate">${esc(e.name) || `<span class="faint">—</span>`}</td>
+    <td class="mono truncate dim">${esc(e.alias || "")}</td>
+    <td class="mono truncate faint">${esc(prettyKey(e.key_json))}</td>
+    <td>${e.pending ? `<span class="badge badge-warn">edited</span> ` : ""}${e.conflicts ? `<span class="badge badge-red">${e.conflicts} conflict${e.conflicts > 1 ? "s" : ""}</span>` : ""}${e.present_on === "both" ? `<span class="badge badge-dim">both</span>` : `<span class="badge badge-dim">server</span>`}</td>
+  </tr>`).join("") || `<tr><td colspan="5" class="empty">No entities match.</td></tr>`;
+  const pager = document.getElementById("entity-pager");
+  if (pager) pager.innerHTML = `
+    <button class="btn btn-sm" ${state.page === 0 ? "disabled" : ""} onclick="state.page--;renderEntityRows()">‹ Prev</button>
+    <span>page ${state.page + 1} / ${Math.max(pages, 1)} · ${data.total.toLocaleString()} rows</span>
+    <button class="btn btn-sm" ${state.page + 1 >= pages ? "disabled" : ""} onclick="state.page++;renderEntityRows()">Next ›</button>`;
+}
+let searchTimer;
+function debouncedSearch(v) { clearTimeout(searchTimer); searchTimer = setTimeout(() => { state.search = v; state.page = 0; renderEntityRows(); }, 300); }
+
+/* -------- attribute-name autocomplete in the search box --------
+   Suggests the family's real attribute names for the token under the caret (only while the token
+   has no filter operator yet). Completing inserts "attr:" and leaves the caret ready for the value. */
+let sugTimer = null, sugItems = [], sugIndex = -1;
+function tokenUnderCaret(el) {
+  const c = el.selectionStart ?? el.value.length;
+  const start = el.value.lastIndexOf(" ", c - 1) + 1;
+  return { start, text: el.value.slice(start, c), end: c };
+}
+function onSearchInput(el) {
+  debouncedSearch(el.value);
+  scheduleSuggestions(el);
+}
+function scheduleSuggestions(el) {
+  clearTimeout(sugTimer);
+  const { text } = tokenUnderCaret(el);
+  if (!text || /[:=~<>!]/.test(text)) { hideAttrSuggest(); return; }
+  sugTimer = setTimeout(async () => {
+    try {
+      const d = await API.get(`/api/entity-attrs?type=${encodeURIComponent(state.family)}&q=${encodeURIComponent(text)}`);
+      if (d.attrs.length === 0) { hideAttrSuggest(); return; }
+      sugItems = d.attrs; sugIndex = -1;
+      const box = document.getElementById("attr-suggest");
+      if (!box) return;
+      box.innerHTML = sugItems.map((a, i) =>
+        `<div class="sug-item" onmousedown="event.preventDefault();pickSuggestion(${i})"><span class="mono">${esc(a.attr)}</span><span class="faint">${a.entities.toLocaleString()} entities</span></div>`).join("");
+      box.hidden = false;
+    } catch { hideAttrSuggest(); }
+  }, 140);
+}
+function pickSuggestion(i) {
+  const el = document.getElementById("entity-search");
+  const a = sugItems[i];
+  if (!el || !a) return;
+  const { start, end } = tokenUnderCaret(el);
+  el.value = el.value.slice(0, start) + a.attr + ":" + el.value.slice(end);
+  el.focus();
+  const pos = start + a.attr.length + 1;
+  el.setSelectionRange(pos, pos);
+  clearTimeout(searchTimer); // nothing searchable yet -- the value comes next
+  hideAttrSuggest();
+}
+function onSearchKey(e) {
+  const box = document.getElementById("attr-suggest");
+  if (!box || box.hidden || !sugItems.length) return;
+  if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+    e.preventDefault();
+    sugIndex = e.key === "ArrowDown" ? Math.min(sugIndex + 1, sugItems.length - 1) : Math.max(sugIndex - 1, 0);
+    [...box.children].forEach((c, i) => c.classList.toggle("sel", i === sugIndex));
+    box.children[sugIndex]?.scrollIntoView({ block: "nearest" });
+  } else if ((e.key === "Enter" || e.key === "Tab") && sugIndex >= 0) {
+    e.preventDefault();
+    pickSuggestion(sugIndex);
+  } else if (e.key === "Escape") {
+    e.stopPropagation(); // the document-level Escape closes the drawer; here it just closes this dropdown
+    hideAttrSuggest();
+  }
+}
+function attrSuggestBlur() { setTimeout(hideAttrSuggest, 150); } // delay so item mousedown/click still lands
+function hideAttrSuggest() {
+  const b = document.getElementById("attr-suggest");
+  if (b) { b.hidden = true; b.innerHTML = ""; }
+  sugItems = []; sugIndex = -1;
+}
+
+document.addEventListener("keydown", (e) => {
+  if (e.key === "/" && !["INPUT", "SELECT", "TEXTAREA"].includes(document.activeElement.tagName)) {
+    e.preventDefault();
+    const s = $("#entity-search"); if (s) s.focus();
+  }
+  if (e.key === "Escape") closeDrawer();
+});
+
+const prettyKey = (kj) => kj.replace(/[{}"]/g, "").replace(/,/g, " · ");
+const familyEmoji = (t) => ({ weapon: "⚔️", accessory: "💠", gem: "💎", costume: "👕", grocery: "🧪", quest: "📜", quest_mission: "🎯", npc: "👤", zone: "🗺️" }[t] || "📦");
+
+/* ---------------- entity drawer ---------------- */
+async function openEntity(type, key) {
+  closeDrawer();
+  const overlay = document.createElement("div");
+  overlay.className = "drawer-overlay"; overlay.id = "drawer-overlay";
+  overlay.onclick = closeDrawer;
+  document.body.appendChild(overlay);
+  const drawer = document.createElement("div");
+  drawer.className = "drawer"; drawer.id = "drawer";
+  drawer.innerHTML = `<div class="loading-block"><div class="skeleton"></div><div class="skeleton" style="width:70%"></div><div class="skeleton" style="width:40%"></div></div>`;
+  document.body.appendChild(drawer);
+  try {
+    state.entity = await API.get(`/api/entity?type=${encodeURIComponent(type)}&key=${encodeURIComponent(key)}`);
+    state.edits = {};
+    renderDrawer();
+  } catch (e) { drawer.innerHTML = `<div class="empty">⚠️ ${esc(e.message)}</div>`; }
+}
+
+function renderDrawer() {
+  const e = state.entity;
+  const groups = [["both", "Shared attributes (client + server)"], ["client", "Client-only (display)"], ["server", "Server-only (gameplay)"]];
+  const icon = e.attrs.find((a) => a.attr === "icon")?.value;
+  const drawer = $("#drawer");
+  drawer.innerHTML = `
+    <div class="drawer-head">
+      ${icon ? `<img class="entity-icon" src="/api/icon?name=${encodeURIComponent(icon)}" onerror="this.style.display='none'">` : ""}
+      <div class="drawer-title">
+        <h3>${esc(e.name || e.alias || prettyKey(e.key_json))}</h3>
+        <div class="sub">
+          <span class="badge badge-purple">${esc(e.entity_type)}</span>
+          <span class="mono">${esc(prettyKey(e.key_json))}</span>
+          ${e.alias ? ` · <span class="mono">${esc(e.alias)}</span>` : ""}
+          · ${e.present_on === "both" ? "on both sides" : "server-side only"}
+        </div>
+        ${e.nameAlias ? `<div class="sub" style="margin-top:6px;display:flex;gap:8px;align-items:center">
+          <span>name:</span><input id="txt-name" value="${esc(e.name || "")}" style="flex:1" placeholder="${esc(e.nameAlias)}">
+          ${e.nameOwnKey === false ? `<span class="badge badge-warn" title="The client shows this item the text from ${esc(e.nameAlias)} because it has no key of its own (Item.Name2.${esc(e.alias || "")}). Saving a new name creates that own key, renaming only this item.">inherited</span>` : ""}
+        </div>` : ""}
+        ${e.descAlias ? `<div class="sub" style="margin-top:4px;display:flex;gap:8px;align-items:center">
+          <span>desc:</span><input id="txt-desc" value="${esc(e.description || "")}" style="flex:1" placeholder="${esc(e.descAlias)}">
+          ${e.descOwnKey === false ? `<span class="badge badge-warn" title="Description inherited from ${esc(e.descAlias)} -- saving creates this item's own key.">inherited</span>` : ""}
+        </div>` : ""}
+      </div>
+      <button class="btn btn-ghost" onclick="closeDrawer()" style="font-size:18px">✕</button>
+    </div>
+    <div class="drawer-body">
+      ${groups.map(([owner, label]) => {
+        const attrs = e.attrs.filter((a) => a.owner === owner);
+        if (!attrs.length) return "";
+        return `<div class="attr-group">${esc(label)}<span class="badge badge-dim">${attrs.length}</span></div>` +
+          attrs.map((a) => {
+            const staged = state.edits[a.attr] !== undefined;
+            const ft = e.fieldTypes[a.attr] || {};
+            const input = ft.options
+              ? `<select onchange="stageEdit('${esc(a.attr)}', this.value)" ${staged ? "" : "onfocus=\"this.dataset.orig=this.value\""}>
+                   <option value=""></option>
+                   ${ft.options.map((o) => `<option value="${esc(o)}" ${a.value === o ? "selected" : ""}>${esc(o)}</option>`).join("")}
+                 </select>`
+              : ft.refTable
+                ? `<span class="ref-wrap"><input value="${esc(staged ? state.edits[a.attr] : a.value ?? "")}"
+                     data-attr="${esc(a.attr)}" data-reftable="${esc(ft.refTable)}"
+                     oninput="onRefInput(this)" onkeydown="onRefKey(event)" onblur="refSuggestBlur()">
+                   <div class="attr-suggest" hidden></div></span>`
+                : `<input value="${esc(staged ? state.edits[a.attr] : a.value ?? "")}" oninput="stageEdit('${esc(a.attr)}', this.value)">`;
+            return `<div class="attr-row ${staged ? "changed" : ""}">
+              <div class="attr-name">${esc(a.attr)}${a.edited ? ` <span class="badge badge-warn">edited</span>` : ""}${ft.kind === "icon" ? ` <span class="badge badge-dim">icon</span>` : ""}</div>
+              <div>${input}
+                ${a.server_value !== null && a.client_value !== null && a.server_value !== a.client_value
+                  ? `<div class="attr-conflict">⚔ server: <span class="val-server val-box">${esc(a.server_value)}</span> client: <span class="val-client val-box">${esc(a.client_value)}</span>
+                       <button class="btn btn-sm" onclick="resolveOne('${esc(e.entity_type)}','${esc(e.key_json)}','${esc(a.attr)}','server')">keep server</button>
+                       <button class="btn btn-sm" onclick="resolveOne('${esc(e.entity_type)}','${esc(e.key_json)}','${esc(a.attr)}','client')">keep client</button></div>`
+                  : ""}
+              </div>
+              <div>${a.edited ? `<button class="btn btn-sm btn-ghost" title="Revert to previous value" onclick="revertEdit('${esc(e.entity_type)}','${esc(e.key_json)}','${esc(a.attr)}')">↩</button>` : ""}</div>
+            </div>`;
+          }).join("");
+      }).join("") || `<div class="empty">No attributes materialized for this entity.</div>`}
+    </div>
+    <div class="drawer-foot">
+      <span class="dim" style="flex:1;font-size:12px" id="drawer-hint">${Object.keys(state.edits).length} staged edit(s) — one save reaches both sides.</span>
+      <button class="btn" onclick="openEntity('${esc(e.entity_type)}','${esc(e.key_json)}')" ${Object.keys(state.edits).length ? "" : "disabled"}>Reset</button>
+      <button class="btn btn-primary" onclick="saveEdits()" ${Object.keys(state.edits).length ? "" : "disabled"}>Save ${Object.keys(state.edits).length || ""}</button>
+    </div>`;
+}
+
+function stageEdit(attr, value) {
+  const a = state.entity.attrs.find((x) => x.attr === attr);
+  const orig = a ? (a.value ?? "") : "";
+  if (value === orig) delete state.edits[attr]; else state.edits[attr] = value;
+  // live-update the row class without rerendering (keeps focus)
+  const rows = $("#drawer").querySelectorAll(".attr-row");
+  rows.forEach((r) => {
+    if (r.querySelector(".attr-name")?.textContent.startsWith(attr)) r.classList.toggle("changed", state.edits[attr] !== undefined);
+  });
+  $("#drawer-hint").textContent = `${Object.keys(state.edits).length} staged edit(s) — one save reaches both sides.`;
+  const saveBtn = $("#drawer").querySelector(".drawer-foot .btn-primary");
+  saveBtn.disabled = Object.keys(state.edits).length === 0;
+  saveBtn.textContent = `Save ${Object.keys(state.edits).length || ""}`.trim();
+}
+
+/* -------- ref-field autocomplete (drawer) --------
+   Ref-typed fields get a live dropdown of the target table's rows, showing BOTH the alias and
+   the id/level so you can find a row by either. Completion is prefix-aware: a value like
+   "item:General_Grocery_Key_1013" keeps its "item:" prefix and completes after the last ':'. */
+let refSugTimer = null;
+const refSug = { input: null, box: null, items: [], idx: -1 };
+function refToken(el) {
+  const v = el.value;
+  const c = el.selectionStart ?? v.length;
+  const cut = v.lastIndexOf(":", c - 1) + 1;
+  return { prefix: v.slice(0, cut), text: v.slice(cut, c), end: c };
+}
+function onRefInput(el) {
+  stageEdit(el.dataset.attr, el.value);
+  clearTimeout(refSugTimer);
+  const { text } = refToken(el);
+  if (!text.trim()) { hideRefSuggest(); return; }
+  refSugTimer = setTimeout(async () => {
+    try {
+      const d = await API.get(`/api/ref-options/${encodeURIComponent(el.dataset.reftable)}?q=${encodeURIComponent(text)}&limit=25`);
+      if (!d.length || document.activeElement !== el) { hideRefSuggest(); return; }
+      refSug.input = el;
+      refSug.box = el.parentElement.querySelector(".attr-suggest");
+      refSug.items = d;
+      refSug.idx = -1;
+      refSug.box.innerHTML = d.map((o, i) =>
+        `<div class="sug-item" onmousedown="event.preventDefault();pickRefSuggestion(${i})">
+           <span class="mono truncate">${esc(o.alias)}</span>
+           <span class="faint" style="white-space:nowrap">${esc(o.id ?? "—")}${o.level != null ? ` · lv${esc(o.level)}` : ""}<span class="dim"> ${esc((o.table || "").replace(/^client_|^server_/, ""))}</span></span>
+         </div>`).join("");
+      refSug.box.hidden = false;
+    } catch { hideRefSuggest(); }
+  }, 140);
+}
+function pickRefSuggestion(i) {
+  const el = refSug.input, o = refSug.items[i];
+  if (!el || !o) return;
+  const { prefix, end } = refToken(el);
+  el.value = prefix + o.alias + el.value.slice(end);
+  el.focus();
+  const pos = (prefix + o.alias).length;
+  el.setSelectionRange(pos, pos);
+  stageEdit(el.dataset.attr, el.value);
+  hideRefSuggest();
+}
+function onRefKey(e) {
+  const box = refSug.box;
+  if (!box || box.hidden || !refSug.items.length) return;
+  if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+    e.preventDefault();
+    refSug.idx = e.key === "ArrowDown" ? Math.min(refSug.idx + 1, refSug.items.length - 1) : Math.max(refSug.idx - 1, 0);
+    [...box.children].forEach((c, i) => c.classList.toggle("sel", i === refSug.idx));
+    box.children[refSug.idx]?.scrollIntoView({ block: "nearest" });
+  } else if ((e.key === "Enter" || e.key === "Tab") && refSug.idx >= 0) {
+    e.preventDefault();
+    pickRefSuggestion(refSug.idx);
+  } else if (e.key === "Escape") {
+    e.stopPropagation();
+    hideRefSuggest();
+  }
+}
+function refSuggestBlur() { setTimeout(hideRefSuggest, 150); }
+function hideRefSuggest() {
+  if (refSug.box) { refSug.box.hidden = true; refSug.box.innerHTML = ""; }
+  refSug.items = []; refSug.idx = -1; refSug.box = null; refSug.input = null;
+}
+
+async function saveEdits() {
+  const e = state.entity;
+  const edits = { ...state.edits };
+  try {
+    const nameEl = $("#txt-name"), descEl = $("#txt-desc");
+    // Client resolves item text KEY-FIRST (Item.Name2.<alias>); the ref is only the fallback.
+    // When the current ref isn't the item's own key, write the new text to the OWN key and
+    // repoint the ref -- editing the inherited row would rename every item sharing it.
+    if (nameEl && e.nameAlias && nameEl.value !== (e.name || "")) {
+      const ownKey = e.alias ? "Item.Name2." + e.alias : e.nameAlias;
+      await API.send("PUT", "/api/text-upsert", { alias: ownKey, text: nameEl.value });
+      if (ownKey !== e.nameAlias) edits["name2"] = ownKey;
+    }
+    if (descEl && e.descAlias && descEl.value !== (e.description || "")) {
+      const ownKey = e.alias ? "Item.Desc2." + e.alias : e.descAlias;
+      await API.send("PUT", "/api/text-upsert", { alias: ownKey, text: descEl.value });
+      if (ownKey !== e.descAlias) edits["description2"] = ownKey;
+    }
+    const res = await API.send("PUT", `/api/entity/${encodeURIComponent(e.entity_type)}`, { keyJson: e.key_json, edits });
+    toast("Saved", `${res.applied} attribute edit(s) queued. ${res.pending} pending — run Write back to apply to the files.`);
+    await refreshOverview();
+    await openEntity(e.entity_type, e.key_json);
+    if (state.view === "data") renderDataView();
+  } catch (err) { toast("Save failed", err.message, "err"); }
+}
+
+async function revertEdit(type, key, attr) {
+  try {
+    const res = await API.send("POST", "/api/edit-revert", { entityType: type, keyJson: key, attr });
+    toast("Reverted", `${attr} → ${res.revertedTo ?? "(empty)"} (queued as edit)`);
+    await refreshOverview(); await openEntity(type, key);
+  } catch (err) { toast("Revert failed", err.message, "err"); }
+}
+
+async function resolveOne(type, key, attr, keep) {
+  try {
+    await API.send("POST", "/api/conflict-resolve", { entityType: type, keyJson: key, attr, keep });
+    toast(`Kept ${keep}`, `${attr} queued with the ${keep} value — write back applies it everywhere.`);
+    await refreshOverview(); await openEntity(type, key);
+  } catch (err) { toast("Resolve failed", err.message, "err"); }
+}
+
+function closeDrawer() { $("#drawer")?.remove(); $("#drawer-overlay")?.remove(); }
+
+/* ---------------- conflicts ---------------- */
+async function renderConflictsView() {
+  const main = $("#main");
+  if (state.conflictFilter) {
+    const { type, attr } = state.conflictFilter;
+    const rows = await API.get(`/api/conflicts?type=${encodeURIComponent(type)}&attr=${encodeURIComponent(attr)}&limit=300`);
+    main.innerHTML = `
+      <div class="toolbar">
+        <h2>${esc(type)} · <span class="mono">${esc(attr)}</span> <span class="faint" style="font-size:13px;font-weight:400">${rows.total.toLocaleString()} conflicts</span></h2>
+        <button class="btn" onclick="resolveAttrAll('${esc(type)}','${esc(attr)}','server',${rows.total})">Keep server for all ${rows.total.toLocaleString()}</button>
+        <button class="btn" onclick="resolveAttrAll('${esc(type)}','${esc(attr)}','client',${rows.total})">Keep client for all</button>
+        <button class="btn" onclick="state.conflictFilter=null;renderConflictsView()">‹ All attributes</button>
+      </div>
+      <div class="card"><div style="max-height:calc(100vh - 190px);overflow:auto">
+      <table class="grid">
+        <thead><tr><th>Entity</th><th>Server</th><th>Client</th><th></th></tr></thead>
+        <tbody>${rows.conflicts.map((c) => `<tr>
+          <td class="mono truncate dim">${esc(c.alias || prettyKey(c.key_json))}</td>
+          <td><span class="val-server val-box">${esc(c.server_value)}</span></td>
+          <td><span class="val-client val-box">${esc(c.client_value)}</span></td>
+          <td style="white-space:nowrap">
+            <button class="btn btn-sm" onclick="resolveOne('${esc(c.entity_type)}','${esc(c.key_json)}','${esc(c.attr)}','server')">keep server</button>
+            <button class="btn btn-sm" onclick="resolveOne('${esc(c.entity_type)}','${esc(c.key_json)}','${esc(c.attr)}','client')">keep client</button>
+          </td></tr>`).join("")}
+        </tbody></table></div></div>
+      <div class="dim" style="padding:10px">Showing ${Math.min(rows.total, 300)} of ${rows.total.toLocaleString()}.</div>`;
+    return;
+  }
+  const summary = await API.get("/api/conflict-summary");
+  const caseOnly = await API.get("/api/conflict-case-count");
+  main.innerHTML = `
+    <h2 style="margin:0 0 6px">Conflict triage</h2>
+    <p class="dim" style="margin:0 0 16px">Attributes where the client and server snapshots disagree. “Keep” queues the chosen value as an edit — write back applies it to both sides.</p>
+    ${caseOnly.count > 0 ? `
+    <div class="card" style="display:flex;align-items:center;gap:14px;margin-bottom:16px;padding:12px 16px">
+      <div style="flex:1">
+        <b>${caseOnly.count.toLocaleString()} conflicts differ only by letter case</b>
+        <span class="dim"> (e.g. <span class="mono">Normal-Box-Grade1</span> vs <span class="mono">normal-box-grade1</span>) — cosmetic alias drift.</span>
+      </div>
+      <button class="btn" onclick="resolveCaseOnly()">Keep server casing for all</button>
+    </div>` : ""}
+    <div class="card"><div style="max-height:calc(100vh - 220px);overflow:auto">
+    <table class="grid">
+      <thead><tr><th>Family</th><th>Attribute</th><th>Conflicts</th><th>Server sample</th><th>Client sample</th></tr></thead>
+      <tbody>${summary.map((c) => `<tr onclick="conflictDrill('${esc(c.entity_type)}','${esc(c.attr)}')">
+        <td class="dim">${esc(c.entity_type)}</td>
+        <td class="mono">${esc(c.attr)}</td>
+        <td><span class="badge badge-warn">${c.conflicts.toLocaleString()}</span></td>
+        <td class="mono truncate"><span class="val-server val-box">${esc(c.sample_server ?? "")}</span></td>
+        <td class="mono truncate"><span class="val-client val-box">${esc(c.sample_client ?? "")}</span></td>
+      </tr>`).join("")}</tbody>
+    </table></div></div>`;
+}
+async function resolveCaseOnly() {
+  try {
+    const r = await API.send("POST", "/api/conflict-resolve-case");
+    toast("Case-only conflicts resolved", `${r.staged.toLocaleString()} server values queued as edits. Run write-back to apply them to both sides.`);
+    await refreshOverview();
+    await renderConflictsView();
+  } catch (e) { toast("Resolve failed", e.message, "err"); }
+}
+function conflictDrill(type, attr) { state.conflictFilter = { type, attr }; nav("conflicts"); }
+async function resolveAttrAll(type, attr, keep, total) {
+  if (!confirm(`Keep ${keep} value for all ${total.toLocaleString()} ${type}/${attr} conflicts? They'll be queued as edits (write-back applies them).`)) return;
+  try {
+    const r = await API.send("POST", "/api/conflict-resolve-attr", { entityType: type, attr, keep });
+    toast(`Kept ${keep} for ${type}/${attr}`, `${r.staged.toLocaleString()} values queued as edits. Run write-back to apply them.`);
+    await refreshOverview();
+    await renderConflictsView();
+  } catch (e) { toast("Resolve failed", e.message, "err"); }
+}
+
+/* ---------------- history ---------------- */
+async function renderHistoryView() {
+  const rows = await API.get("/api/edithistory?limit=200");
+  $("#main").innerHTML = `
+    <h2 style="margin:0 0 16px">Edit history</h2>
+    <div class="card"><div style="max-height:calc(100vh - 190px);overflow:auto">
+    <table class="grid">
+      <thead><tr><th>When</th><th>Family</th><th>Entity</th><th>Attribute</th><th>Old</th><th>New</th></tr></thead>
+      <tbody>${rows.map((h) => `<tr onclick="openEntity('${esc(h.entity_type)}','${esc(h.key_json)}')">
+        <td class="faint mono" style="width:130px">${esc(h.at)}</td>
+        <td class="dim">${esc(h.entity_type)}</td>
+        <td class="mono truncate faint">${esc(prettyKey(h.key_json))}</td>
+        <td class="mono truncate">${esc(h.attr)}</td>
+        <td class="mono truncate dim">${esc(h.old_value ?? "")}</td>
+        <td class="mono truncate">${esc(h.new_value ?? "")}</td>
+      </tr>`).join("") || `<tr><td colspan="6" class="empty">Nothing yet.</td></tr>`}</tbody>
+    </table></div></div>`;
+}
+
+/* ---------------- actions ---------------- */
+async function runWriteback() {
+  const btn = $("#btn-writeback");
+  btn.disabled = true; btn.textContent = "Writing back…";
+  try {
+    const res = await API.send("POST", "/api/writeback");
+    if (res.ok) toast("Write-back complete", `${res.pending} edit(s) still pending.\n${res.output.split("\n").slice(0, 12).join("\n")}`);
+    else toast("Write-back FAILED", res.output.slice(0, 600), "err", 10000);
+    await refreshOverview();
+    if (state.view === "data") renderDataView();
+    if (state.view === "history") renderHistoryView();
+  } catch (e) { toast("Write-back failed", e.message, "err"); }
+  btn.disabled = false;
+  btn.innerHTML = `<span class="pulse" id="wb-pending-dot" hidden></span> Write back <span class="badge badge-inbtn" id="wb-pending-count" hidden>0</span>`;
+  refreshOverview();
+}
+
+async function pushServer() {
+  toast("Pushing server files…", "", "warn", 1500);
+  const fams = ["weapon", "accessory", "gem", "costume", "grocery"];
+  const outs = [];
+  for (const f of fams) {
+    try { const r = await API.send("POST", `/api/save-server/${f}`); outs.push(`${f}: ${r.ok ? "ok" : "FAILED"}`); }
+    catch (e) { outs.push(`${f}: ${e.message}`); }
+  }
+  toast("Push server", outs.join("\n"), outs.every((o) => o.includes("ok")) ? "ok" : "err", 8000);
+}
+
+async function rebuildClient() {
+  toast("Rebuilding client…", "export → build → repack; this takes a while", "warn", 2500);
+  try {
+    const r = await API.send("POST", "/api/build-client");
+    toast(r.ok ? "Client rebuilt" : `Rebuild failed at: ${r.stage}`, (r.xmlRepackOutput || r.buildOutput || r.output || "").slice(0, 500), r.ok ? "ok" : "err", 9000);
+    if (state.view === "dashboard") renderDashboardView();
+  } catch (e) { toast("Rebuild failed", e.message, "err"); }
+}
+
+async function deployClient() {
+  toast("Deploying to game…", "installing xml.dat + local.dat into the client folder", "warn", 2000);
+  try {
+    const r = await API.send("POST", "/api/deploy-client");
+    const lines = (r.results || []).map((x) => `${x.name}: ${x.ok ? (x.detail || "ok") : (x.error || "failed")}`).join("\n");
+    toast(r.ok ? "Deployed to game" : "Deploy failed", lines, r.ok ? "ok" : "err", 8000);
+    if (state.view === "dashboard") renderDashboardView();
+  } catch (e) { toast("Deploy failed", e.message, "err"); }
+}
+
+async function restoreClientBackup() {
+  if (!confirm("Restore the game folder's xml.dat/local.dat from the .zcode-bak backups (the files that were installed before this tool first deployed)?")) return;
+  try {
+    const r = await API.send("POST", "/api/deploy-client?action=restore");
+    const lines = (r.results || []).map((x) => `${x.name}: ${x.ok ? (x.detail || "ok") : (x.error || "failed")}`).join("\n");
+    toast(r.ok ? "Backup restored" : "Restore failed", lines, r.ok ? "ok" : "err", 8000);
+    if (state.view === "dashboard") renderDashboardView();
+  } catch (e) { toast("Restore failed", e.message, "err"); }
+}
+
+/* ---------------- raw tables (compact generic browser) ---------------- */
+function renderTablesView() {
+  $("#main").innerHTML = `
+    <div class="toolbar"><h2>Raw tables</h2>
+      <input type="search" id="tbl-search" placeholder="Search 19k tables…" oninput="debounceTables(this.value)"></div>
+    <div class="card"><div id="tbl-list" class="loading-block"><div class="skeleton"></div><div class="skeleton" style="width:60%"></div></div></div>`;
+  debounceTables("");
+}
+let tblTimer;
+function debounceTables(q) { clearTimeout(tblTimer); tblTimer = setTimeout(() => loadTables(q), 300); }
+async function loadTables(q) {
+  const tables = await API.get(`/api/tables?search=${encodeURIComponent(q)}`);
+  const el = $("#tbl-list");
+  if (!el) return;
+  el.className = "";
+  el.innerHTML = `<table class="grid"><tbody>
+    ${tables.slice(0, 300).map((t) => `<tr onclick="openRawTable('${esc(typeof t === "string" ? t : t.table || t.name)}')">
+      <td class="mono">${esc(typeof t === "string" ? t : t.table || t.name)}</td></tr>`).join("")}
+  </tbody></table>
+  ${tables.length > 300 ? `<div class="dim" style="padding:10px">…${tables.length - 300} more, keep typing to narrow down.</div>` : ""}`;
+}
+async function openRawTable(table) {
+  // Raw (blob) tables: xmldat_* nested-XML families -- show the XML itself, editable.
+  if (table.startsWith("xmldat_")) return openRawBlobTable(table);
+  const rows = await API.get(`/api/tables/${encodeURIComponent(table)}/rows?limit=100`);
+  const cols = rows.previewCols || [];
+  const html = `
+    <div class="toolbar"><h2 class="mono">${esc(table)}</h2>
+      <button class="btn" onclick="renderTablesView()">‹ back</button>
+      <button class="btn" onclick="exportRawTable('${esc(table)}')">Export to working tree</button></div>
+    <div class="card"><div style="max-height:calc(100vh - 190px);overflow:auto">
+    <table class="grid">
+      <thead><tr>${(cols.length ? cols : Object.keys(rows.rows?.[0] || { row: "" })).map((c) => `<th>${esc(c)}</th>`).join("")}</tr></thead>
+      <tbody>${(rows.rows || []).map((r) => `<tr onclick='alert(JSON.stringify(${JSON.stringify(r).replace(/'/g, "&#39;")}))'>
+        ${Object.entries(r).map(([k, v]) => `<td class="mono truncate">${esc(v ?? "")}</td>`).join("")}</tr>`).join("")}
+      </tbody></table></div></div>`;
+  $("#main").innerHTML = html;
+}
+async function exportRawTable(table) {
+  try {
+    const r = await API.send("POST", `/api/tables/${encodeURIComponent(table)}/export`);
+    toast(r.ok ? "Exported" : "Export failed", `${r.exportedTo || ""}\n${r.note || r.output || ""}`, r.ok ? "ok" : "err", 7000);
+  } catch (e) { toast("Export failed", e.message, "err"); }
+}
+
+/* ---------------- raw blob tables (xmldat_*) ---------------- */
+async function openRawBlobTable(table) {
+  $("#main").innerHTML = `<div class="loading-block"><div class="skeleton"></div><div class="skeleton" style="width:70%"></div></div>`;
+  let d;
+  try { d = await API.get(`/api/raw-table/${encodeURIComponent(table)}`); }
+  catch (e) { $("#main").innerHTML = `<div class="empty">⚠️ ${esc(e.message)}</div>`; return; }
+  $("#main").innerHTML = `
+    <div class="toolbar"><h2 class="mono">${esc(table)}</h2>
+      <button class="btn" onclick="renderTablesView()">‹ back</button>
+      <button class="btn" onclick="saveRawBlob('${esc(table)}')">Save (DB + source file)</button></div>
+    <div class="dim" style="padding:0 2px 8px;font-size:12px">nested XML — editing writes the blob AND ${esc(d.sourcePath || "?")}; the next client rebuild ships it.</div>
+    <div class="card" style="padding:0">
+      <textarea id="raw-xml" spellcheck="false" style="width:100%;height:calc(100vh - 210px);background:var(--bg);color:var(--text);border:0;padding:12px;font-family:Consolas,monospace;font-size:12px;resize:none;outline:none">${esc(d.content)}</textarea>
+    </div>`;
+}
+async function saveRawBlob(table) {
+  const content = $("#raw-xml")?.value;
+  if (content === undefined) return;
+  try {
+    const r = await API.send("PUT", `/api/raw-table/${encodeURIComponent(table)}`, { content });
+    toast("Saved", r.sourcePath || table);
+  } catch (e) { toast("Save failed", e.message, "err", 8000); }
+}
+
+/* ---------------- boot ---------------- */
+(async function boot() {
+  await refreshOverview();
+  if (!location.hash) location.hash = "#/dashboard";
+  await route();
+})();

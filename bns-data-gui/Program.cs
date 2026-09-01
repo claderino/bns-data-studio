@@ -1,0 +1,1863 @@
+// bns-data-gui: a local web app for browsing and editing BnS item data joined by
+// scripts/sql/items-resolved.sql, saving edits two independent ways:
+//   - "save" -- writes the edited server-side row into the SQLite dataset, then exports it back into a
+//     working copy of D:\server-files. This is the real, immediate, gameplay-affecting change: the server
+//     daemons (GameDaemon.exe etc.) read that XML directly, no compiled .bin involved at all.
+//   - "build-client" -- exports client_text (display name/description only -- see README) into a working
+//     copy of the client's own xml-dump tree, then runs bns-datafile-builder's from-scratch build to produce
+//     a fresh datafile.bin/localfile.bin pair. Separate from "save" because it's a different source tree,
+//     a heavier pipeline, and only covers display text, not gameplay stats -- see the project README.
+//
+// Neither working tree is the real D:\server-files or the real client install -- both are one-time-seeded
+// copies under scratch/gui-workingtree/, so this tool can never silently mutate the actual reference data
+// this whole project's findings are built from.
+using System.Diagnostics;
+using Microsoft.Data.Sqlite;
+
+// Repo root (the folder holding bns-data-gui/, bns-datafile-builder/, bns-xml-loader/,
+// bnsdat-cli/, unified-overlay/). Tool and manifest paths below resolve from here so the repo
+// runs from wherever it is cloned; DATA paths (the DB, defs, working trees, game install) stay
+// absolute -- they are machine-specific volumes, see README.md.
+var repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", ".."));
+
+var AppConfig = new
+{
+    DbPath = @"D:\BnSFindings\scratch\bns-data.sqlite",
+    XmlLoaderExe = Path.Combine(repoRoot, @"bns-xml-loader\bin\Release\net10.0\bns-xml-loader.exe"),
+    DatafileBuilderExe = Path.Combine(repoRoot, @"bns-datafile-builder\bin\Release\net6.0\bns-datafile-builder.exe"),
+    ServerWorkingTree = @"D:\BnSFindings\scratch\gui-workingtree\server-files",
+    // bns-datafile-builder's GetTableFiles() hardcodes "<tables-root>\tables\<name>.xml" (and
+    // "...\tables\<parent>\<subtable>.xml" for split tables, e.g. item/weapon.xml) -- ClientWorkingTree here
+    // is the tables-root passed to `build`, so the actual XML lives one level down, under "tables\".
+    ClientWorkingTree = @"D:\BnSFindings\scratch\gui-workingtree\client-tablesroot",
+    DefsPath = @"D:\BnSFindings\scratch\defs-extract\TableDefs_0.0.210.6668_x86 GARENA",
+    ClientVersion = "0.0.210.6668",
+    LocalfileManifest = Path.Combine(repoRoot, @"bns-datafile-builder\localfile-tables.txt"),
+    // Which table Types the real client stores zlib-compressed (findings/bin-dat-container-formats.md:
+    // writing these uncompressed ballooned localfile.bin 10MiB -> 90+MiB AND broke the live client --
+    // the engine lazy-decompresses these tables unconditionally, so an uncompressed table reads as
+    // garbage, the documented #invalid bug). REQUIRED for any build meant to run in the real client.
+    CompressedTypesManifest = Path.Combine(repoRoot, @"bns-datafile-builder\compressed-table-types.txt"),
+    // Server tree root -- used ONLY for the builder's dungeon proper-case alias merge (the
+    // client's own dungeon table ships corrupted "ngeon_" aliases; the server copy has the
+    // proper "Dungeon_" ones the official alias trie resolved instances through).
+    ServerFilesRoot = @"D:\server-files - Copy",
+    ClientBuildOutputDir = @"D:\BnSFindings\scratch\gui-workingtree\client-build-output",
+    BnsDatCliExe = Path.Combine(repoRoot, @"bnsdat-cli\bin\Release\net10.0\bnsdat-cli.exe"),
+    // Real unpacked copies of the actual installed client's xml.dat/local.dat (bnsdat-cli unpack), seeded
+    // once -- everything except datafile.bin/localfile.bin themselves (loose sibling files like
+    // client.config2.xml, dataversion.txt, text/, outsource/) stays as-is; each build overwrites just the
+    // two .bin files in place before repacking, since round-trip repack was verified byte-identical.
+    DatXmlTemplateDir = @"D:\BnSFindings\scratch\gui-workingtree\dat-template\xml.dat.files",
+    // The real client install's unpacked xml.dat tree -- source root of the xmldat_quest_* blob
+    // tables (see the quest-export pass in /api/build-client). GUI-OWNED copy under the working
+    // tree (client-dat\, seeded once by unpacking the installed pair) -- the game folder itself
+    /// is touched ONLY by the Deploy action, so builds keep working even if the install moves.
+    ClientQuestSourceRoot = @"D:\BnSFindings\scratch\gui-workingtree\client-dat\xml.dat.files",
+    // The real client's own localfile.bin (used by diagnostics) and its loose local.dat files tree
+    // (the source for the template re-seed in /api/build-client) -- GUI-owned copies, same root.
+    OriginalLocalfileBin = @"D:\BnSFindings\scratch\gui-workingtree\client-dat\local.dat.files\localfile.bin",
+    OriginalLocalDatFiles = @"D:\BnSFindings\scratch\gui-workingtree\client-dat\local.dat.files",
+    // Live install targets for the Deploy action -- the packed dats that the .files unpack roots
+    // above were extracted FROM (same folders, next to the unpacked trees).
+    GameXmlDatPath = @"D:\ClientFiles\Client\Blade & Soul Rebellion 1.8.1 - Stable\Game\contents\Local\GARENA\data\xml.dat",
+    GameLocalDatPath = @"D:\ClientFiles\Client\Blade & Soul Rebellion 1.8.1 - Stable\Game\contents\Local\GARENA\THAI\data\local.dat",
+    DatLocalTemplateDir = @"D:\BnSFindings\scratch\gui-workingtree\dat-template\local.dat.files",
+    // Real source roots -- source_path values recorded at load time are absolute paths under these, used to
+    // compute the RELATIVE path (preserving subdirectories like "item\weapon.xml" or
+    // "zonetriggereventcond\npc-killed-event.xml") when exporting into a working tree. Server-files is flat
+    // (no subdirs), but a large fraction of the real client dump is nested -- exporting by basename alone
+    // would silently target the wrong (flat) path for every nested client table.
+    ServerSourceRoot = @"D:\server-files - Copy",
+    ClientSourceRoot = @"D:\BnSFindings\scratch\real-client-xmldat-verify\dump-retry\tables",
+    // Table-scoped attribute -> {kind, options[], refTable} graph, plus reverse-ref edges, produced by
+    // `bns-datafile-builder dump-schema-graph` from the same TableDefs schema this whole pipeline already
+    // trusts -- lets the GUI render <select> dropdowns for enum-typed (seq/seq16/prop_seq/prop_field) columns
+    // and reference-aware autocomplete for ref/tref/icon-typed columns instead of plain text inputs for
+    // every field. Keyed by (schemaTable, attribute) -- unlike the old flattened field-types.json, a bare
+    // attribute name that means different things on different tables resolves correctly per table.
+    SchemaGraphPath = @"D:\BnSFindings\scratch\schema-graph.json",
+    // Icon preview (research task, 2026-08-23): icon-typed columns (e.g. weapon/costume/accessory "icon")
+    // store a bare Texture2D object name, sometimes with a trailing ":N" this project hasn't identified a
+    // use for (always ":1" in every sample seen, so treated as a fixed, droppable suffix) -- e.g.
+    // "Costume_60050_JinM_col2:1". Confirmed (findings/icon-asset-extraction.md) that essentially all such
+    // costume/accessory icons live in one single shared 10k-texture atlas package, "00008758.upk", under
+    // the real client's own CookedPC directory -- extracted headlessly via UModel's own CLI export mode
+    // (umodel_64.exe -export -png), not the PackageExtract tool used elsewhere in this project (that one
+    // dumps raw un-decoded texture properties, not an actual image).
+    UmodelExe = @"D:\BnSFindings\scratch\umodel-inspect\umodel_64.exe",
+    CookedPcDir = @"D:\ClientFiles\Client\Blade & Soul Rebellion 1.8.1 - Stable\Game\contents\bns\CookedPC",
+    IconAtlasPackage = "00008758",
+    IconCacheDir = @"D:\BnSFindings\scratch\gui-workingtree\icon-cache",
+    // items_resolved is a materialized CREATE TABLE ... AS SELECT snapshot (scripts/sql/items-resolved.sql),
+    // not a live view -- a newly duplicated item's rows land in server_*/client_*/client_text directly, so
+    // items_resolved needs an explicit re-run (safe/idempotent, starts with its own DROP TABLE IF EXISTS) to
+    // pick them up. The duplicate-item endpoint does this automatically so a new item is searchable right away.
+    ItemsResolvedScriptPath = Path.Combine(repoRoot, @"sql\items-resolved.sql"),
+    // Unified overlay write-back (findings/unified-overlay.md): pushes unified_attr edits into every
+    // client/server copy (incl. quest/mission file surgery and zone name-derived tables), seconds per run.
+    RubyExe = @"C:\Ruby26-x64\bin\ruby.exe",
+
+    WritebackScript = Path.Combine(repoRoot, @"unified-overlay\writeback-targeted.rb"),
+
+};
+
+var Families = new Dictionary<string, FamilyConfig>
+{
+    ["weapon"] = new("server_weapondata_live", "client_weapon", null),
+    ["accessory"] = new("server_accessorydata_live", "client_accessory", "config_accessorydata_default"),
+    ["gem"] = new("server_gemdata_default", "client_gem", null),
+    ["costume"] = new("server_costumedata_live", "client_costume", null),
+    ["grocery"] = new("server_grocerydata_live", "client_grocery", null),
+};
+
+SchemaGraph LoadSchemaGraph(string path)
+{
+    var tables = new Dictionary<string, Dictionary<string, FieldTypeInfo>>();
+    var reverse = new Dictionary<string, List<ReverseRefEntry>>();
+    if (!File.Exists(path)) return new SchemaGraph(tables, reverse);
+    using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(path));
+
+    foreach (var tableProp in doc.RootElement.GetProperty("tables").EnumerateObject())
+    {
+        var byAttr = new Dictionary<string, FieldTypeInfo>();
+        foreach (var attrProp in tableProp.Value.EnumerateObject())
+        {
+            var kind = attrProp.Value.GetProperty("kind").GetString()!;
+            string[]? options = attrProp.Value.TryGetProperty("options", out var opts)
+                ? opts.EnumerateArray().Select(x => x.GetString()!).ToArray() : null;
+            string? refTable = attrProp.Value.TryGetProperty("refTable", out var rt) ? rt.GetString() : null;
+            byAttr[attrProp.Name] = new FieldTypeInfo(kind, options, refTable);
+        }
+        tables[tableProp.Name] = byAttr;
+    }
+
+    foreach (var targetProp in doc.RootElement.GetProperty("reverseRefs").EnumerateObject())
+    {
+        var list = new List<ReverseRefEntry>();
+        foreach (var e in targetProp.Value.EnumerateArray())
+            list.Add(new ReverseRefEntry(
+                e.GetProperty("sourceTable").GetString()!,
+                e.GetProperty("attr").GetString()!,
+                e.TryGetProperty("repeat", out var rep) ? rep.GetInt32() : 1,
+                e.TryGetProperty("required", out var req) && req.GetBoolean()));
+        reverse[targetProp.Name] = list;
+    }
+    return new SchemaGraph(tables, reverse);
+}
+
+// Table-scoped: schemaTable must be a real key in graph.Tables (a TableDefs table or subtable name, e.g.
+// "weapon", "npc", "effect" -- Families dict keys already ARE these names for the 5 item families; use
+// ResolveSchemaTableName() below to get one for an arbitrary SQLite table name).
+Dictionary<string, object> FieldTypesFor(string schemaTable, IEnumerable<string> cols, SchemaGraph graph)
+{
+    var result = new Dictionary<string, object>();
+    if (!graph.Tables.TryGetValue(schemaTable, out var byAttr)) return result;
+    foreach (var c in cols)
+        if (byAttr.TryGetValue(c, out var info))
+            result[c] = new { kind = info.Kind, options = info.Options, refTable = info.RefTable };
+    return result;
+}
+
+SqliteConnection OpenDb()
+{
+    var conn = new SqliteConnection($"Data Source={AppConfig.DbPath}");
+    conn.Open();
+    return conn;
+}
+
+List<string> FindCandidateTablesUncached(SqliteConnection conn, string refTable)
+{
+    var target = NormalizeTableName(refTable);
+
+    // Curated fallback for schema names that have a well-known real candidate set but no single SQLite table
+    // literally named that -- fuzzy matching below can never find a table named exactly "item" or "effect".
+    // Checked first (these two normalized names never collide with a real single-table exact match).
+    if (target == "item")
+        return new List<string> { "client_weapon", "client_accessory", "client_gem", "client_costume", "client_grocery" };
+    if (target == "effect")
+    {
+        var effectTables = new List<string>();
+        using var effCmd = conn.CreateCommand();
+        effCmd.CommandText = "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'server\\_effectdata\\_%' ESCAPE '\\' ORDER BY name";
+        using var effReader = effCmd.ExecuteReader();
+        while (effReader.Read()) effectTables.Add(effReader.GetString(0));
+        return effectTables;
+    }
+
+    var candidates = new List<(string table, int score)>();
+    using (var cmd = conn.CreateCommand())
+    {
+        // Restricted to server_/client_/config_-prefixed tables -- same universe every other table-browsing
+        // endpoint here uses (see IsKnownPrefix). Without this, non-game-data helper tables built by other
+        // endpoints (e.g. items_resolved, item_brand_resolved -- alias column present, but no _row column)
+        // can fuzzy-match a common refTable like "item" and blow up resolve-ref's SELECT _row query below.
+        cmd.CommandText = "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE '\\_%' ESCAPE '\\' AND (name LIKE 'server_%' OR name LIKE 'client_%' OR name LIKE 'config_%')";
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            var name = reader.GetString(0);
+            var norm = NormalizeTableName(StripTablePrefixSuffix(name));
+            if (norm == target) candidates.Add((name, 0));
+            else if (norm.Contains(target) || target.Contains(norm)) candidates.Add((name, 1));
+        }
+    }
+    // Prefer exact (score-0) matches over fuzzy (score-1) noise -- e.g. "item-brand" fuzzy-matching
+    // "server_duelbotequippeditemdata" or "server_effectdata_assassin" before ever reaching the real
+    // exact-match table. Only fall back to fuzzy matches when there are zero exact ones.
+    var exactMatches = candidates.Where(c => c.score == 0).ToList();
+    var chosen = exactMatches.Count > 0 ? exactMatches : candidates;
+    return chosen.OrderBy(c => c.score).Take(10).Select(c => c.table).ToList();
+}
+
+HashSet<string> GetEditableColumnsUncached(SqliteConnection conn, string table)
+{
+    var cols = new HashSet<string>();
+    using var cmd = conn.CreateCommand();
+    cmd.CommandText = "SELECT name FROM pragma_table_info(@t)";
+    cmd.Parameters.AddWithValue("@t", table);
+    using var reader = cmd.ExecuteReader();
+    while (reader.Read())
+    {
+        var n = reader.GetString(0);
+        if (n is "_row" or "_attr_order" or "_close_space") continue;
+        cols.Add(n);
+    }
+    return cols;
+}
+
+string NormalizeTableName(string s) => s.Replace("-", "").Replace("_", "").ToLowerInvariant();
+
+// Strips the same server_/client_/config_ prefix and _live/_default/data_live/data_default suffix
+// FindCandidateTables already strips in the opposite direction -- factored out so both directions of the
+// SQLite-name <-> schema-name mapping use one normalization rule, not two copies that could drift.
+string StripTablePrefixSuffix(string sqliteTable)
+{
+    var stripped = sqliteTable;
+    foreach (var prefix in new[] { "server_", "client_", "config_" })
+        if (stripped.StartsWith(prefix)) { stripped = stripped[prefix.Length..]; break; }
+    foreach (var suffix in new[] { "data_live", "data_default", "_live", "_default" })
+        if (stripped.EndsWith(suffix)) { stripped = stripped[..^suffix.Length]; break; }
+    return stripped;
+}
+
+// Inverse of FindCandidateTables: given a real SQLite table name (e.g. "server_effectdata_item",
+// "client_npc"), find the TableDefs schema table/subtable name that best describes its columns (e.g.
+// "effect", "npc"). Needed so table-scoped field-type/ref lookups work for the generic "All Tables"
+// browser too, not just the 5 curated item families (which already know their own schema name via the
+// Families dict key itself). Best effort, same "fuzzy is fine, exact wins when it exists" philosophy as
+// FindCandidateTables: tier 1 is an exact normalized match; tier 2 picks the LONGEST schema name that's a
+// substring of the stripped table name, so e.g. "effectdataitem" (from server_effectdata_item) resolves to
+// "effect" (6 chars) rather than the shorter, also-matching "item" (4 chars).
+string? ResolveSchemaTableName(string sqliteTable, SchemaGraph graph)
+{
+    var norm = NormalizeTableName(StripTablePrefixSuffix(sqliteTable));
+
+    foreach (var schemaName in graph.Tables.Keys)
+        if (NormalizeTableName(schemaName) == norm) return schemaName;
+
+    string? best = null;
+    int bestLen = 0;
+    foreach (var schemaName in graph.Tables.Keys)
+    {
+        var schemaNorm = NormalizeTableName(schemaName);
+        if (norm.Contains(schemaNorm) && schemaNorm.Length > bestLen) { best = schemaName; bestLen = schemaNorm.Length; }
+    }
+    return best;
+}
+
+string? ResolveText(SqliteConnection conn, string? alias)
+{
+    if (string.IsNullOrEmpty(alias)) return null;
+    using var cmd = conn.CreateCommand();
+    cmd.CommandText = "SELECT text FROM client_text WHERE alias = @a LIMIT 1";
+    cmd.Parameters.AddWithValue("@a", alias);
+    return cmd.ExecuteScalar() as string;
+}
+
+// Classic edit distance, used to suggest attribute names for typo'd search filters.
+int Levenshtein(string a, string b)
+{
+    var prev = new int[b.Length + 1];
+    var cur = new int[b.Length + 1];
+    for (var j = 0; j <= b.Length; j++) prev[j] = j;
+    foreach (var ca in a)
+    {
+        cur[0] = prev[0] + 1;
+        for (var j = 1; j <= b.Length; j++)
+            cur[j] = Math.Min(Math.Min(cur[j - 1] + 1, prev[j] + 1), prev[j - 1] + (ca == b[j - 1] ? 0 : 1));
+        (prev, cur) = (cur, prev);
+    }
+    return prev[b.Length];
+}
+
+string? GetSourcePath(SqliteConnection conn, string table)
+{
+    using var cmd = conn.CreateCommand();
+    cmd.CommandText = "SELECT source_path FROM _bns_table_meta WHERE table_name = @t";
+    cmd.Parameters.AddWithValue("@t", table);
+    return cmd.ExecuteScalar() as string;
+}
+
+async Task<(bool ok, string output)> RunProcess(string exe, IEnumerable<string> args)
+{
+    var psi = new ProcessStartInfo(exe)
+    {
+        RedirectStandardOutput = true,
+        RedirectStandardError = true,
+        UseShellExecute = false,
+    };
+    // bns-datafile-builder targets net6.0 (inherited from the vendored BnsBinTool.Core source) but only the
+    // .NET 10 runtime is installed on this box -- roll-forward lets the installed 10.0 runtime host it
+    // without needing a separate net6.0 install. No-op for bns-xml-loader, which already targets net10.0.
+    psi.EnvironmentVariables["DOTNET_ROLL_FORWARD"] = "LatestMajor";
+    foreach (var a in args) psi.ArgumentList.Add(a);
+    using var proc = Process.Start(psi)!;
+    var stdout = await proc.StandardOutput.ReadToEndAsync();
+    var stderr = await proc.StandardError.ReadToEndAsync();
+    await proc.WaitForExitAsync();
+    var output = stdout + (stderr.Length > 0 ? "\n[stderr]\n" + stderr : "");
+    return (proc.ExitCode == 0, output);
+}
+
+// Mirror every file under src into dst (creating subdirs). The relative slice must not start with
+// a separator: Path.Combine(dst, "\quest\...") treats it as ROOTED and writes to the drive root
+// (found the hard way -- D:\quest et al. materialized). Compares mtimes so unchanged trees are a
+// no-op.
+void ReseedTree(string src, string dst)
+{
+    var srcRoot = Path.TrimEndingDirectorySeparator(src) + Path.DirectorySeparatorChar;
+    Directory.CreateDirectory(dst);
+    foreach (var dir in Directory.GetDirectories(src, "*", SearchOption.AllDirectories))
+        Directory.CreateDirectory(Path.Combine(dst, dir.Substring(srcRoot.Length)));
+    foreach (var file in Directory.GetFiles(src, "*", SearchOption.AllDirectories))
+    {
+        var target = Path.Combine(dst, file.Substring(srcRoot.Length));
+        if (!File.Exists(target) || File.GetLastWriteTimeUtc(file) != File.GetLastWriteTimeUtc(target))
+            File.Copy(file, target, overwrite: true);
+    }
+}
+
+async Task<(bool ok, string output, string outPath)> ExportTable(SqliteConnection conn, string table, string workingTreeRoot, string realSourceRoot)
+{
+    var sourcePath = GetSourcePath(conn, table);
+    if (sourcePath == null) return (false, $"no _bns_table_meta.source_path recorded for {table}", "");
+    // Preserve subdirectory structure (e.g. "item\weapon.xml", "zonetriggereventcond\npc-killed-event.xml")
+    // -- a large fraction of the real client dump is nested, and exporting by basename alone would silently
+    // target the wrong (flat) path in the working tree for every one of those tables.
+    var relative = Path.GetRelativePath(realSourceRoot, sourcePath);
+    var outPath = Path.Combine(workingTreeRoot, relative);
+    if (!File.Exists(outPath))
+        return (false, $"{relative} not found under working tree {workingTreeRoot} (expected the one-time seed copy from {realSourceRoot} to have put it there)", outPath);
+    var (ok, output) = await RunProcess(AppConfig.XmlLoaderExe, new[] { "export", AppConfig.DbPath, table, outPath });
+    return (ok, output, outPath);
+}
+
+var SchemaGraphInstance = LoadSchemaGraph(AppConfig.SchemaGraphPath);
+
+// Global (process-lifetime) memoization for FindCandidateTables -- the underlying sqlite_master table list
+// never changes while the app is running, and heavily-referenced schema names (e.g. "effect" has ~508
+// distinct reverse-ref source schemas) would otherwise re-run a full sqlite_master scan per candidate on
+// every single /api/related request. Keyed by refTable (the raw string passed in, same as the function's
+// own parameter), not by normalized name, since that's exactly what callers already key on.
+var FindCandidateTablesCache = new System.Collections.Concurrent.ConcurrentDictionary<string, List<string>>();
+
+// Cached wrapper around FindCandidateTablesUncached (defined above) -- see the comment on
+// FindCandidateTablesCache. Public callers (/api/ref-options, /api/resolve-ref, /api/ref-template,
+// /api/related) all keep calling this name; only the internals changed.
+List<string> FindCandidateTables(SqliteConnection conn, string refTable)
+{
+    if (FindCandidateTablesCache.TryGetValue(refTable, out var cached)) return cached;
+    var result = FindCandidateTablesUncached(conn, refTable);
+    FindCandidateTablesCache[refTable] = result;
+    return result;
+}
+
+// Same justification as FindCandidateTablesCache: a SQLite table's column set never changes during the
+// process's lifetime, but /api/related used to re-run `PRAGMA table_info` once per raw reverse-ref edge
+// (~1163 PRAGMA queries for schemaTable="item"), most of them for tables it had already inspected.
+var GetEditableColumnsCache = new System.Collections.Concurrent.ConcurrentDictionary<string, HashSet<string>>();
+
+// Cached wrapper around GetEditableColumnsUncached (defined above). Every existing caller keeps the same
+// name and signature; only the internals changed.
+HashSet<string> GetEditableColumns(SqliteConnection conn, string table)
+{
+    if (GetEditableColumnsCache.TryGetValue(table, out var cached)) return cached;
+    var result = GetEditableColumnsUncached(conn, table);
+    GetEditableColumnsCache[table] = result;
+    return result;
+}
+
+// Clones a row (by _row) into a new row in the same table, copying every real column verbatim (including
+// _attr_order/_close_space, so the clone exports identically to the source until edited) except for whatever
+// the caller overrides. Used for "duplicate as new item" -- cloning a known-good real row is what guarantees
+// the result satisfies whatever required/default-value rules the schema has, without this project needing to
+// re-derive them (bns-data-gui doesn't load the TableDefs schema itself, only bns-datafile-builder does).
+async Task<(bool ok, long? newRow, string? error)> CloneRow(SqliteConnection conn, string table, long templateRow, Dictionary<string, object?> overrides)
+{
+    var colValues = new Dictionary<string, object?>();
+    string? attrOrder = null;
+    object? closeSpace = null;
+    using (var cmd = conn.CreateCommand())
+    {
+        cmd.CommandText = $"SELECT * FROM \"{table}\" WHERE _row = @row";
+        cmd.Parameters.AddWithValue("@row", templateRow);
+        using var r = await cmd.ExecuteReaderAsync();
+        if (!await r.ReadAsync()) return (false, null, "template row not found");
+        for (int i = 0; i < r.FieldCount; i++)
+        {
+            var name = r.GetName(i);
+            if (name == "_row") continue;
+            if (name == "_attr_order") { attrOrder = r.IsDBNull(i) ? null : r.GetString(i); continue; }
+            if (name == "_close_space") { closeSpace = r.IsDBNull(i) ? null : (object)r.GetInt64(i); continue; }
+            colValues[name] = r.IsDBNull(i) ? null : r.GetValue(i);
+        }
+    }
+    foreach (var (k, v) in overrides) colValues[k] = v;
+
+    using var insertCmd = conn.CreateCommand();
+    var cols = new List<string> { "\"_attr_order\"", "\"_close_space\"" };
+    var pnames = new List<string> { "@ord", "@cs" };
+    insertCmd.Parameters.AddWithValue("@ord", (object?)attrOrder ?? DBNull.Value);
+    insertCmd.Parameters.AddWithValue("@cs", closeSpace ?? DBNull.Value);
+    int p = 0;
+    foreach (var (k, v) in colValues)
+    {
+        cols.Add($"\"{k}\"");
+        var pn = $"@p{p++}";
+        pnames.Add(pn);
+        insertCmd.Parameters.AddWithValue(pn, v ?? DBNull.Value);
+    }
+    insertCmd.CommandText = $"INSERT INTO \"{table}\" ({string.Join(",", cols)}) VALUES ({string.Join(",", pnames)})";
+    await insertCmd.ExecuteNonQueryAsync();
+    using var lastId = conn.CreateCommand();
+    lastId.CommandText = "SELECT last_insert_rowid()";
+    var newRow = (long)(await lastId.ExecuteScalarAsync())!;
+    return (true, newRow, null);
+}
+
+long NextFreeItemId(SqliteConnection conn, FamilyConfig fc)
+{
+    // Item ids are one keyspace across every family in the client's item library, so the next
+    // free id must clear the max of ALL families' tables -- not just the family being inserted
+    // into (an id colliding with another family's (id, level) pair would silently lose in-game).
+    long max = 0;
+    foreach (var ofc in Families.Values)
+    {
+        foreach (var table in new[] { ofc.ServerTable, ofc.ClientTable })
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = $"SELECT COALESCE(MAX(CAST(id AS INTEGER)), 0) FROM \"{table}\"";
+            max = Math.Max(max, (long)cmd.ExecuteScalar()!);
+        }
+    }
+    return max + 1;
+}
+
+var builder = WebApplication.CreateBuilder(args);
+var app = builder.Build();
+// This is a local dev tool whose wwwroot changes without warning -- without explicit
+// Cache-Control, browsers heuristically cache index.html/app.js/styles.css and serve stale
+// UI after edits (bit us twice: versioned asset URLs got cached under their own version).
+// no-cache still allows cheap 304 revalidation via ETag/Last-Modified.
+app.Use(async (ctx, next) =>
+{
+    ctx.Response.OnStarting(() => { ctx.Response.Headers.CacheControl = "no-cache"; return Task.CompletedTask; });
+    await next();
+});
+app.UseDefaultFiles();
+app.UseStaticFiles();
+
+// ================================================================================================
+// Unified overlay API -- the primary data surface. One edit in unified_attr reaches both the
+// client and server copies via scripts/unified-overlay/writeback-targeted.rb (see
+// findings/unified-overlay.md). The old items_resolved-based list/detail/save endpoints were
+// removed: they wrote client and server tables separately, which is exactly the edit-twice
+// trap the overlay exists to eliminate.
+// ================================================================================================
+
+// ---- Overview: every entity family with counts (drives the sidebar + dashboard) ----
+app.MapGet("/api/overview", () =>
+{
+    using var conn = OpenDb();
+    var families = new List<object>();
+    long totalEntities = 0, totalPending = 0, totalConflicts = 0;
+    using (var cmd = conn.CreateCommand())
+    {
+        cmd.CommandText = @"
+SELECT t.entity_type, t.key_cols, t.server_table, t.client_table,
+  (SELECT COUNT(*) FROM unified_entity e WHERE e.entity_type = t.entity_type),
+  (SELECT COUNT(*) FROM unified_entity e WHERE e.entity_type = t.entity_type AND e.present_on = 'both'),
+  (SELECT COUNT(*) FROM unified_conflict c WHERE c.entity_type = t.entity_type AND c.resolution IS NULL),
+  (SELECT COUNT(*) FROM unified_attr a WHERE a.entity_type = t.entity_type AND a.edited = 1),
+  (SELECT COUNT(*) FROM unified_attr_owner o WHERE o.entity_type = t.entity_type)
+FROM unified_entity_type t ORDER BY t.entity_type";
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+        {
+            var entities = r.GetInt64(4);
+            var pending = r.GetInt64(7);
+            var conflicts = r.GetInt64(6);
+            totalEntities += entities; totalPending += pending; totalConflicts += conflicts;
+            families.Add(new
+            {
+                entity_type = r.GetString(0),
+                key_cols = r.GetString(1),
+                server_table = r.IsDBNull(2) ? null : r.GetString(2),
+                client_table = r.IsDBNull(3) ? null : r.GetString(3),
+                entities,
+                both = r.GetInt64(5),
+                conflicts,
+                pending,
+                attrs = r.GetInt64(8),
+            });
+        }
+    }
+    return Results.Json(new { families, totalEntities, totalPending, totalConflicts });
+});
+
+// ---- Entity list for one family, with display-name resolution (name2 -> client_text) ----
+app.MapGet("/api/entities", (string type, string? search, string? present, int? offset, int? limit) =>
+{
+    using var conn = OpenDb();
+    var take = Math.Clamp(limit ?? 100, 1, 500);
+    var skip = Math.Max(offset ?? 0, 0);
+    var hasPresent = present is "server" or "client" or "both";
+
+    // Search syntax: whitespace-separated tokens. Plain tokens fuzzy-match alias/id/name (AND-combined).
+    // "attr<op>value" tokens filter on unified_attr, which covers BOTH the client and server copy of the
+    // attribute: ":"/"=" exact (case-insensitive), "~" contains, "!=" not-equal, ">", ">=", "<", "<="
+    // numeric. Example: "price:500 attack-power>=10".
+    var plainTerms = new List<string>();
+    var attrFilters = new List<(string attr, string op, string value)>();
+    if (!string.IsNullOrWhiteSpace(search))
+    {
+        var tokenRe = new System.Text.RegularExpressions.Regex(@"^([A-Za-z0-9_-]+?)(>=|<=|!=|>|<|~|:|=)(.+)$");
+        foreach (var tok in search.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries))
+        {
+            var m = tokenRe.Match(tok);
+            if (!m.Success) { plainTerms.Add(tok); continue; }
+            var attr = m.Groups[1].Value;
+            // A typo'd attr name would otherwise just match 0 rows and look like "no results" --
+            // validate it exists on this family and offer near-misses instead.
+            using (var vc = conn.CreateCommand())
+            {
+                vc.CommandText = "SELECT 1 FROM unified_attr WHERE entity_type = @t AND attr = @a LIMIT 1";
+                vc.Parameters.AddWithValue("@t", type);
+                vc.Parameters.AddWithValue("@a", attr);
+                if (vc.ExecuteScalar() == null)
+                {
+                    // Suggest near-misses: substring matches first, then edit-distance (catches
+                    // transpositions like "prise" -> "price" that LIKE can't).
+                    var candidates = new List<string>();
+                    using (var sc = conn.CreateCommand())
+                    {
+                        sc.CommandText = "SELECT DISTINCT attr FROM unified_attr WHERE entity_type = @t";
+                        sc.Parameters.AddWithValue("@t", type);
+                        using var sr = sc.ExecuteReader();
+                        while (sr.Read()) candidates.Add(sr.GetString(0));
+                    }
+                    var suggestions = candidates
+                        .OrderBy(a => a.Contains(attr, StringComparison.OrdinalIgnoreCase) ? 0 : 1)
+                        .ThenBy(a => Levenshtein(a, attr))
+                        .Where(a => a.Contains(attr, StringComparison.OrdinalIgnoreCase) || Levenshtein(a, attr) <= Math.Max(2, attr.Length / 3))
+                        .Take(5)
+                        .ToList();
+                    return Results.BadRequest(new
+                    {
+                        error = $"unknown attribute '{attr}' for {type}"
+                            + (suggestions.Count > 0 ? $" — did you mean: {string.Join(", ", suggestions)}?" : ""),
+                    });
+                }
+            }
+            attrFilters.Add((attr, m.Groups[2].Value, m.Groups[3].Value));
+        }
+    }
+
+    var where = new List<string> { "e.entity_type = @type" };
+    var bind = new List<(string name, object value)> { ("@type", type) };
+    if (hasPresent) { where.Add("e.present_on = @present"); bind.Add(("@present", present!)); }
+    for (var i = 0; i < plainTerms.Count; i++)
+    {
+        where.Add($"(e.alias LIKE @p{i} OR e.key_json LIKE @p{i} OR t.text LIKE @p{i} OR na.value LIKE @p{i})");
+        bind.Add(($"@p{i}", "%" + plainTerms[i] + "%"));
+    }
+    for (var i = 0; i < attrFilters.Count; i++)
+    {
+        var (attr, op, val) = attrFilters[i];
+        var cond = op switch
+        {
+            "~" => "fa.value LIKE @v" + i,
+            "!=" => "fa.value <> @v" + i + " COLLATE NOCASE",
+            ">" or ">=" or "<" or "<=" => $"CAST(fa.value AS REAL) {op} CAST(@v{i} AS REAL)",
+            _ => "fa.value = @v" + i + " COLLATE NOCASE",
+        };
+        where.Add($"EXISTS (SELECT 1 FROM unified_attr fa WHERE fa.entity_type = e.entity_type AND fa.key_json = e.key_json AND fa.attr = @a{i} AND {cond})");
+        bind.Add(($"@a{i}", attr));
+        bind.Add(($"@v{i}", op == "~" ? "%" + val + "%" : val));
+    }
+    var whereSql = string.Join(" AND ", where);
+    var fromSql = @"FROM unified_entity e
+LEFT JOIN unified_attr na ON na.entity_type = e.entity_type AND na.key_json = e.key_json AND na.attr = 'name2'
+LEFT JOIN client_text t ON t.alias = na.value";
+
+    long total;
+    using (var countCmd = conn.CreateCommand())
+    {
+        countCmd.CommandText = $"SELECT COUNT(*) {fromSql} WHERE {whereSql}";
+        foreach (var (n, v) in bind) countCmd.Parameters.AddWithValue(n, v);
+        total = (long)countCmd.ExecuteScalar()!;
+    }
+
+    using var cmd = conn.CreateCommand();
+    // edited-first ordering surfaces pending edits at the top of the list
+    cmd.CommandText = $@"
+SELECT e.key_json, e.alias, e.present_on, t.text,
+  (SELECT COUNT(*) FROM unified_attr a WHERE a.entity_type = e.entity_type AND a.key_json = e.key_json AND a.edited = 1),
+  (SELECT COUNT(*) FROM unified_conflict c WHERE c.entity_type = e.entity_type AND c.key_json = e.key_json AND c.resolution IS NULL),
+  (SELECT a2.value FROM unified_attr a2 WHERE a2.entity_type = e.entity_type AND a2.key_json = e.key_json AND a2.attr = 'icon')
+{fromSql} WHERE {whereSql}
+ORDER BY 5 DESC, (t.text IS NULL), t.text, e.alias, e.key_json
+LIMIT @take OFFSET @skip";
+    foreach (var (n, v) in bind) cmd.Parameters.AddWithValue(n, v);
+    cmd.Parameters.AddWithValue("@take", take);
+    cmd.Parameters.AddWithValue("@skip", skip);
+
+    var rows = new List<object>();
+    using var reader = cmd.ExecuteReader();
+    while (reader.Read())
+    {
+        rows.Add(new
+        {
+            key_json = reader.GetString(0),
+            alias = reader.IsDBNull(1) ? null : reader.GetString(1),
+            present_on = reader.GetString(2),
+            name = reader.IsDBNull(3) ? null : reader.GetString(3),
+            pending = reader.GetInt64(4),
+            conflicts = reader.GetInt64(5),
+            icon = reader.IsDBNull(6) ? null : reader.GetString(6),
+        });
+    }
+    return Results.Json(new { total, offset = skip, limit = take, entities = rows });
+});
+
+// ---- Entity detail: every attribute with ownership, conflict state, edit state ----
+app.MapGet("/api/entity", (string type, string key) =>
+{
+    using var conn = OpenDb();
+    string? alias = null, presentOn = null, name = null, description = null, nameAlias = null, descAlias = null;
+    string? serverTable = null, clientTable = null, keyCols = null;
+    using (var ecmd = conn.CreateCommand())
+    {
+        ecmd.CommandText = @"SELECT e.alias, e.present_on, t.server_table, t.client_table, t.key_cols FROM unified_entity e
+JOIN unified_entity_type t ON t.entity_type = e.entity_type
+WHERE e.entity_type = @t AND e.key_json = @k";
+        ecmd.Parameters.AddWithValue("@t", type);
+        ecmd.Parameters.AddWithValue("@k", key);
+        using var r = ecmd.ExecuteReader();
+        if (!r.Read()) return Results.NotFound(new { error = "entity not found" });
+        alias = r.IsDBNull(0) ? null : r.GetString(0);
+        presentOn = r.GetString(1);
+        serverTable = r.IsDBNull(2) ? null : r.GetString(2);
+        clientTable = r.IsDBNull(3) ? null : r.GetString(3);
+        keyCols = r.GetString(4);
+    }
+
+    var attrs = new List<object>();
+    using (var cmd = conn.CreateCommand())
+    {
+        cmd.CommandText = @"
+SELECT a.attr, a.value, a.edited, IFNULL(o.owner, 'both'), c.server_value, c.client_value, IFNULL(c.resolution, '')
+FROM unified_attr a
+LEFT JOIN unified_attr_owner o ON o.entity_type = a.entity_type AND o.attr = a.attr
+LEFT JOIN unified_conflict c ON c.entity_type = a.entity_type AND c.key_json = a.key_json AND c.attr = a.attr
+WHERE a.entity_type = @t AND a.key_json = @k
+ORDER BY CASE IFNULL(o.owner,'both') WHEN 'both' THEN 0 WHEN 'client' THEN 1 ELSE 2 END, a.attr";
+        cmd.Parameters.AddWithValue("@t", type);
+        cmd.Parameters.AddWithValue("@k", key);
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+        {
+            var attr = r.GetString(0);
+            var value = r.IsDBNull(1) ? null : r.GetString(1);
+            attrs.Add(new
+            {
+                attr,
+                value,
+                edited = r.GetInt64(2) != 0,
+                owner = r.GetString(3),
+                server_value = r.IsDBNull(4) ? null : r.GetString(4),
+                client_value = r.IsDBNull(5) ? null : r.GetString(5),
+                resolution = r.IsDBNull(6) ? null : r.GetString(6),
+            });
+            if (attr == "name2") { nameAlias = value; }
+            if (attr == "description2") { descAlias = value; }
+        }
+    }
+    name = ResolveText(conn, nameAlias);
+    description = ResolveText(conn, descAlias);
+    // The client resolves item display text KEY-FIRST: it looks up "Item.Name2.<row alias>" in the
+    // text table and only falls back to the row the name2/description2 ref points at when that key
+    // is missing (bnsre RE, in-game verified). When the ref is NOT the item's own key, the shown
+    // text is INHERITED -- editing it would rewrite the shared row for every item falling back to
+    // it, so the UI flags it and saveEdits creates the item's own key instead.
+    var nameOwnKey = nameAlias != null && alias != null && nameAlias == "Item.Name2." + alias;
+    var descOwnKey = descAlias != null && alias != null && descAlias == "Item.Desc2." + alias;
+
+    // best-effort schema-table mapping so field types (dropdowns/ref autocomplete) still work
+    string? schemaTable = SchemaGraphInstance.Tables.ContainsKey(type) ? type : null;
+    if (schemaTable == null && serverTable != null && SchemaGraphInstance.Tables.Count > 0)
+        schemaTable = ResolveSchemaTableName(serverTable, SchemaGraphInstance);
+    var fieldTypes = schemaTable != null && SchemaGraphInstance.Tables.TryGetValue(schemaTable, out var byAttr)
+        ? byAttr.ToDictionary(kv => kv.Key, kv => (object)new { kind = kv.Value.Kind, options = kv.Value.Options, refTable = kv.Value.RefTable })
+        : new Dictionary<string, object>();
+
+    return Results.Json(new
+    {
+        entity_type = type, key_json = key, alias, present_on = presentOn,
+        server_table = serverTable, client_table = clientTable, key_cols = keyCols,
+        attrs, fieldTypes, schemaTable,
+        name, description, nameAlias, descAlias, nameOwnKey, descOwnKey,
+    });
+});
+
+// ---- Edit: upsert unified_attr rows (edited=1). One write here = both sides after write-back. ----
+var entityAttrCache = new Dictionary<string, List<(string attr, long count)>>(); // see /api/entity-attrs below
+app.MapPut("/api/entity/{type}", (string type, EditRequest body) =>
+{
+    if (body.Edits is not { Count: > 0 }) return Results.BadRequest(new { error = "no edits" });
+    using var conn = OpenDb();
+    using (var v = conn.CreateCommand())
+    {
+        v.CommandText = "SELECT COUNT(*) FROM unified_entity_type WHERE entity_type = @t";
+        v.Parameters.AddWithValue("@t", type);
+        if ((long)v.ExecuteScalar() == 0) return Results.NotFound(new { error = "unknown entity type" });
+    }
+    using var tx = conn.BeginTransaction();
+    using var cmd = conn.CreateCommand();
+    cmd.CommandText = @"
+INSERT INTO unified_attr(entity_type, key_json, attr, value, edited, edited_at)
+VALUES (@t, @k, @attr, @v, 1, datetime('now'))
+ON CONFLICT(entity_type, key_json, attr) DO UPDATE
+SET value = excluded.value, edited = 1, edited_at = datetime('now')";
+    cmd.Parameters.AddWithValue("@t", type);
+    cmd.Parameters.AddWithValue("@k", body.KeyJson);
+    cmd.Transaction = tx;
+    var attrP = cmd.Parameters.Add("@attr", SqliteType.Text);
+    var valP = cmd.Parameters.Add("@v", SqliteType.Text);
+    foreach (var (attr, value) in body.Edits)
+    {
+        attrP.Value = attr;
+        valP.Value = (object?)value ?? DBNull.Value;
+        cmd.ExecuteNonQuery();
+    }
+    tx.Commit();
+    lock (entityAttrCache) entityAttrCache.Clear(); // an upsert can introduce an attr this family never had
+    long pending;
+    using (var p = conn.CreateCommand())
+    {
+        p.CommandText = "SELECT COUNT(*) FROM unified_attr WHERE edited = 1";
+        pending = (long)p.ExecuteScalar()!;
+    }
+    return Results.Json(new { ok = true, applied = body.Edits.Count, pending });
+});
+
+// ---- Attribute-name autocomplete for the entity search box: the family's REAL attribute names
+// with how many entities carry each. Prefix matches rank before substring matches. The per-family
+// GROUP BY is a full scan of that family's rows, so the result is cached in-process; the cache is
+// dropped by any edit that could have created a new attr (see PUT /api/entity above).
+app.MapGet("/api/entity-attrs", (string type, string? q, int? limit) =>
+{
+    List<(string attr, long count)> attrs;
+    lock (entityAttrCache)
+    {
+        if (!entityAttrCache.TryGetValue(type, out attrs))
+        {
+            using var conn = OpenDb();
+            attrs = new List<(string, long)>();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT attr, COUNT(*) FROM unified_attr WHERE entity_type = @t GROUP BY attr ORDER BY attr";
+            cmd.Parameters.AddWithValue("@t", type);
+            using var r = cmd.ExecuteReader();
+            while (r.Read()) attrs.Add((r.GetString(0), r.GetInt64(1)));
+            entityAttrCache[type] = attrs;
+        }
+    }
+    var term = (q ?? "").Trim().ToLowerInvariant();
+    IEnumerable<(string attr, long count)> ordered = attrs;
+    if (term.Length > 0)
+        ordered = attrs.Where(a => a.attr.ToLowerInvariant().StartsWith(term))
+            .Concat(attrs.Where(a => !a.attr.ToLowerInvariant().StartsWith(term) && a.attr.ToLowerInvariant().Contains(term)));
+    var take = Math.Clamp(limit ?? 8, 1, 25);
+    return Results.Json(new
+    {
+        total = attrs.Count,
+        attrs = ordered.Take(take).Select(a => new { attr = a.attr, entities = a.count }),
+    });
+});
+
+// ---- Edit the display text itself (client_text rows referenced by name2/description2) ----
+app.MapPut("/api/text", (TextEditRequest body) =>
+{
+    if (string.IsNullOrWhiteSpace(body.Alias)) return Results.BadRequest(new { error = "alias required" });
+    using var conn = OpenDb();
+    using var cmd = conn.CreateCommand();
+    cmd.CommandText = "UPDATE client_text SET text = @t WHERE alias = @a";
+    cmd.Parameters.AddWithValue("@t", (object?)body.Text ?? DBNull.Value);
+    cmd.Parameters.AddWithValue("@a", body.Alias);
+    var affected = cmd.ExecuteNonQuery();
+    return affected == 0
+        ? Results.NotFound(new { error = "no text row for alias" })
+        : Results.Json(new { ok = true, rows = affected });
+});
+
+// Upsert variant used for own-key renames: the client resolves item text KEY-FIRST
+// ("Item.Name2.<row alias>"), so giving an item a unique display name means creating that key
+// when it doesn't exist yet (plus repointing the item's name2 ref at it -- done by the caller
+// through the normal entity-edit queue). Insert takes the next sequential auto-id: text is an
+// AutoKey table, ids are walk positions in the compiled library.
+app.MapPut("/api/text-upsert", (TextEditRequest body) =>
+{
+    if (string.IsNullOrWhiteSpace(body.Alias)) return Results.BadRequest(new { error = "alias required" });
+    using var conn = OpenDb();
+    using (var cmd = conn.CreateCommand())
+    {
+        cmd.CommandText = "UPDATE client_text SET text = @t WHERE alias = @a";
+        cmd.Parameters.AddWithValue("@t", (object?)body.Text ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("@a", body.Alias);
+        if (cmd.ExecuteNonQuery() > 0)
+            return Results.Json(new { ok = true, created = false });
+    }
+    long nextAutoId;
+    using (var cmd = conn.CreateCommand())
+    {
+        cmd.CommandText = "SELECT COALESCE(MAX(CAST(\"auto-id\" AS INTEGER)), 0) + 1 FROM client_text";
+        nextAutoId = (long)cmd.ExecuteScalar()!;
+    }
+    using (var cmd = conn.CreateCommand())
+    {
+        cmd.CommandText = "INSERT INTO client_text (\"auto-id\", alias, text) VALUES (@a, @al, @t)";
+        cmd.Parameters.AddWithValue("@a", nextAutoId);
+        cmd.Parameters.AddWithValue("@al", body.Alias);
+        cmd.Parameters.AddWithValue("@t", (object?)body.Text ?? "");
+        cmd.ExecuteNonQuery();
+    }
+    return Results.Json(new { ok = true, created = true });
+});
+
+// ---- Run the targeted write-back (seconds; covers every family incl. quests/missions/zones) ----
+app.MapPost("/api/writeback", async () =>
+{
+    var (ok, output) = await RunProcess(AppConfig.RubyExe, new[] { AppConfig.WritebackScript, AppConfig.DbPath });
+    long pending;
+    using (var conn = OpenDb())
+    using (var p = conn.CreateCommand())
+    {
+        p.CommandText = "SELECT COUNT(*) FROM unified_attr WHERE edited = 1";
+        pending = (long)p.ExecuteScalar()!;
+    }
+    return Results.Json(new { ok, pending, output });
+});
+
+// ---- Conflicts ----
+// All conflict reads filter resolution IS NULL: a resolved conflict (per-attr keep, or the
+// case-only bulk resolve below) is decided and staged as an edit -- triage shouldn't keep
+// counting it. The rows stay in unified_conflict as a historical record until the next
+// bootstrap re-compares the actual tables.
+app.MapGet("/api/conflict-summary", () =>
+{
+    using var conn = OpenDb();
+    var rows = new List<object>();
+    using var cmd = conn.CreateCommand();
+    cmd.CommandText = "SELECT entity_type, attr, conflicts, sample_server, sample_client FROM v_conflict_summary ORDER BY conflicts DESC";
+    using var r = cmd.ExecuteReader();
+    while (r.Read())
+        rows.Add(new { entity_type = r.GetString(0), attr = r.GetString(1), conflicts = r.GetInt64(2), sample_server = r.IsDBNull(3) ? null : r.GetString(3), sample_client = r.IsDBNull(4) ? null : r.GetString(4) });
+    return Results.Json(rows);
+});
+
+app.MapGet("/api/conflicts", (string? type, string? attr, int? offset, int? limit) =>
+{
+    using var conn = OpenDb();
+    var take = Math.Clamp(limit ?? 100, 1, 500);
+    var skip = Math.Max(offset ?? 0, 0);
+    var where = new List<string> { "c.resolution IS NULL" };
+    if (!string.IsNullOrWhiteSpace(type)) where.Add("c.entity_type = @type");
+    if (!string.IsNullOrWhiteSpace(attr)) where.Add("c.attr = @attr");
+    var whereSql = where.Count > 0 ? "WHERE " + string.Join(" AND ", where) : "";
+
+    long total;
+    using (var cc = conn.CreateCommand())
+    {
+        cc.CommandText = $"SELECT COUNT(*) FROM unified_conflict c {whereSql}";
+        if (!string.IsNullOrWhiteSpace(type)) cc.Parameters.AddWithValue("@type", type);
+        if (!string.IsNullOrWhiteSpace(attr)) cc.Parameters.AddWithValue("@attr", attr);
+        total = (long)cc.ExecuteScalar()!;
+    }
+    using var cmd = conn.CreateCommand();
+    cmd.CommandText = $@"
+SELECT c.entity_type, c.key_json, c.attr, c.server_value, c.client_value, c.resolution,
+  (SELECT e.alias FROM unified_entity e WHERE e.entity_type = c.entity_type AND e.key_json = c.key_json)
+FROM unified_conflict c {whereSql} ORDER BY c.entity_type, c.attr, c.key_json LIMIT @take OFFSET @skip";
+    if (!string.IsNullOrWhiteSpace(type)) cmd.Parameters.AddWithValue("@type", type);
+    if (!string.IsNullOrWhiteSpace(attr)) cmd.Parameters.AddWithValue("@attr", attr);
+    cmd.Parameters.AddWithValue("@take", take);
+    cmd.Parameters.AddWithValue("@skip", skip);
+    var rows = new List<object>();
+    using var r = cmd.ExecuteReader();
+    while (r.Read())
+        rows.Add(new { entity_type = r.GetString(0), key_json = r.GetString(1), attr = r.GetString(2), server_value = r.IsDBNull(3) ? null : r.GetString(3), client_value = r.IsDBNull(4) ? null : r.GetString(4), resolution = r.IsDBNull(5) ? null : r.GetString(5), alias = r.IsDBNull(6) ? null : r.GetString(6) });
+    return Results.Json(new { total, offset = skip, limit = take, conflicts = rows });
+});
+
+// ---- Resolve a conflict: apply one side's value everywhere (edit-once semantics) ----
+app.MapPost("/api/conflict-resolve", (ConflictResolveRequest body) =>
+{
+    using var conn = OpenDb();
+    string? chosen;
+    using (var c = conn.CreateCommand())
+    {
+        c.CommandText = "SELECT server_value, client_value FROM unified_conflict WHERE entity_type=@t AND key_json=@k AND attr=@a";
+        c.Parameters.AddWithValue("@t", body.EntityType);
+        c.Parameters.AddWithValue("@k", body.KeyJson);
+        c.Parameters.AddWithValue("@a", body.Attr);
+        using var r = c.ExecuteReader();
+        if (!r.Read()) return Results.NotFound(new { error = "conflict not found" });
+        chosen = body.Keep == "client" ? (r.IsDBNull(1) ? null : r.GetString(1)) : (r.IsDBNull(0) ? null : r.GetString(0));
+    }
+    using var tx = conn.BeginTransaction();
+    using (var u = conn.CreateCommand())
+    {
+        u.Transaction = tx;
+        u.CommandText = @"INSERT INTO unified_attr(entity_type, key_json, attr, value, edited, edited_at)
+VALUES (@t, @k, @a, @v, 1, datetime('now'))
+ON CONFLICT(entity_type, key_json, attr) DO UPDATE SET value = excluded.value, edited = 1, edited_at = datetime('now')";
+        u.Parameters.AddWithValue("@t", body.EntityType);
+        u.Parameters.AddWithValue("@k", body.KeyJson);
+        u.Parameters.AddWithValue("@a", body.Attr);
+        u.Parameters.AddWithValue("@v", (object?)chosen ?? DBNull.Value);
+        u.ExecuteNonQuery();
+    }
+    using (var rc = conn.CreateCommand())
+    {
+        rc.Transaction = tx;
+        rc.CommandText = "UPDATE unified_conflict SET resolution = @res WHERE entity_type=@t AND key_json=@k AND attr=@a";
+        rc.Parameters.AddWithValue("@res", body.Keep == "client" ? "client" : "server");
+        rc.Parameters.AddWithValue("@t", body.EntityType);
+        rc.Parameters.AddWithValue("@k", body.KeyJson);
+        rc.Parameters.AddWithValue("@a", body.Attr);
+        rc.ExecuteNonQuery();
+    }
+    tx.Commit();
+    return Results.Json(new { ok = true, applied = chosen, note = "queued as an edit -- run write-back to push it to both sides" });
+});
+
+// ---- Bulk-resolve conflicts whose ONLY difference is letter case, keeping the SERVER casing.
+// ~68k of the ~82k conflicts are pure case drift (gem pouch-appearance "Normal-Box-Grade1" vs
+// "normal-box-grade1", "Gem-1" vs "gem-1", ...). SQLite's lower() is ASCII-only, which is fine --
+// these values are ASCII aliases. Same semantics as the per-attr resolve, just set-based: stage
+// the server value as the unified value (edited=1), mark the conflict rows resolved; write-back
+// then pushes the server casing into the client copy too.
+app.MapGet("/api/conflict-case-count", () =>
+{
+    using var conn = OpenDb();
+    using var c = conn.CreateCommand();
+    c.CommandText = CaseOnlyWhereSql("SELECT COUNT(*) FROM unified_conflict", "");
+    return Results.Json(new { count = (long)c.ExecuteScalar()! });
+});
+
+app.MapPost("/api/conflict-resolve-case", () =>
+{
+    using var conn = OpenDb();
+    using var tx = conn.BeginTransaction();
+    long staged;
+    using (var u = conn.CreateCommand())
+    {
+        u.Transaction = tx;
+        u.CommandText = CaseOnlyWhereSql(@"
+INSERT INTO unified_attr(entity_type, key_json, attr, value, edited, edited_at)
+SELECT c.entity_type, c.key_json, c.attr, c.server_value, 1, datetime('now')
+FROM unified_conflict c", @"
+ON CONFLICT(entity_type, key_json, attr) DO UPDATE
+SET value = excluded.value, edited = 1, edited_at = datetime('now')");
+        staged = u.ExecuteNonQuery();
+    }
+    using (var rc = conn.CreateCommand())
+    {
+        rc.Transaction = tx;
+        rc.CommandText = CaseOnlyWhereSql("UPDATE unified_conflict SET resolution = 'server'", "");
+        rc.ExecuteNonQuery();
+    }
+    tx.Commit();
+    long pending;
+    using (var p = conn.CreateCommand())
+    {
+        p.CommandText = "SELECT COUNT(*) FROM unified_attr WHERE edited = 1";
+        pending = (long)p.ExecuteScalar()!;
+    }
+    return Results.Json(new { ok = true, staged, pending, note = "queued as edits -- run write-back to push server casing to both sides" });
+});
+
+string CaseOnlyWhereSql(string head, string tail) => $@"
+{head}
+WHERE server_value IS NOT NULL AND client_value IS NOT NULL
+  AND server_value <> client_value
+  AND lower(server_value) = lower(client_value)
+  AND resolution IS NULL{tail}";
+
+// ---- Bulk-resolve every unresolved conflict of one (entity_type, attr) pair with the chosen
+// side's value -- the drill-down's "keep server/client for ALL N" buttons. Same staging
+// semantics as the per-row resolve, just set-based (npc/run-speed alone is ~3.6k rows).
+app.MapPost("/api/conflict-resolve-attr", (ConflictResolveAttrRequest body) =>
+{
+    if (body.Keep is not ("server" or "client")) return Results.BadRequest(new { error = "keep must be server or client" });
+    using var conn = OpenDb();
+    using var tx = conn.BeginTransaction();
+    string valCol = body.Keep == "server" ? "server_value" : "client_value";
+    long staged;
+    using (var u = conn.CreateCommand())
+    {
+        u.Transaction = tx;
+        u.CommandText = $@"
+INSERT INTO unified_attr(entity_type, key_json, attr, value, edited, edited_at)
+SELECT c.entity_type, c.key_json, c.attr, c.{valCol}, 1, datetime('now')
+FROM unified_conflict c
+WHERE c.entity_type = @t AND c.attr = @a AND c.resolution IS NULL
+ON CONFLICT(entity_type, key_json, attr) DO UPDATE
+SET value = excluded.value, edited = 1, edited_at = datetime('now')";
+        u.Parameters.AddWithValue("@t", body.EntityType);
+        u.Parameters.AddWithValue("@a", body.Attr);
+        staged = u.ExecuteNonQuery();
+    }
+    using (var rc = conn.CreateCommand())
+    {
+        rc.Transaction = tx;
+        rc.CommandText = "UPDATE unified_conflict SET resolution = @res WHERE entity_type = @t AND attr = @a AND resolution IS NULL";
+        rc.Parameters.AddWithValue("@res", body.Keep);
+        rc.Parameters.AddWithValue("@t", body.EntityType);
+        rc.Parameters.AddWithValue("@a", body.Attr);
+        rc.ExecuteNonQuery();
+    }
+    tx.Commit();
+    long pending;
+    using (var p = conn.CreateCommand())
+    {
+        p.CommandText = "SELECT COUNT(*) FROM unified_attr WHERE edited = 1";
+        pending = (long)p.ExecuteScalar()!;
+    }
+    return Results.Json(new { ok = true, staged, pending, note = "queued as edits -- run write-back to apply them to both sides" });
+});
+
+// ---- Edit history (auto-filled by the unified_attr trigger) ----
+app.MapGet("/api/edithistory", (int? limit) =>
+{
+    using var conn = OpenDb();
+    var take = Math.Clamp(limit ?? 100, 1, 1000);
+    var rows = new List<object>();
+    using var cmd = conn.CreateCommand();
+    cmd.CommandText = @"SELECT id, entity_type, key_json, attr, old_value, new_value, at, by
+FROM unified_edit_log ORDER BY id DESC LIMIT @take";
+    cmd.Parameters.AddWithValue("@take", take);
+    using var r = cmd.ExecuteReader();
+    while (r.Read())
+        rows.Add(new { id = r.GetInt64(0), entity_type = r.GetString(1), key_json = r.GetString(2), attr = r.GetString(3), old_value = r.IsDBNull(4) ? null : r.GetString(4), new_value = r.IsDBNull(5) ? null : r.GetString(5), at = r.GetString(6), by = r.IsDBNull(7) ? null : r.GetString(7) });
+    return Results.Json(rows);
+});
+
+// ---- Revert an edit to its previous value (from the trigger's log) ----
+app.MapPost("/api/edit-revert", (EditRevertRequest body) =>
+{
+    using var conn = OpenDb();
+    string? oldValue;
+    using (var c = conn.CreateCommand())
+    {
+        c.CommandText = "SELECT old_value FROM unified_edit_log WHERE entity_type=@t AND key_json=@k AND attr=@a ORDER BY id DESC LIMIT 1";
+        c.Parameters.AddWithValue("@t", body.EntityType);
+        c.Parameters.AddWithValue("@k", body.KeyJson);
+        c.Parameters.AddWithValue("@a", body.Attr);
+        var res = c.ExecuteScalar();
+        if (res == null) return Results.NotFound(new { error = "no history for this edit" });
+        oldValue = res as string;
+    }
+    using var u = conn.CreateCommand();
+    u.CommandText = @"INSERT INTO unified_attr(entity_type, key_json, attr, value, edited, edited_at)
+VALUES (@t, @k, @a, @v, 1, datetime('now'))
+ON CONFLICT(entity_type, key_json, attr) DO UPDATE SET value = excluded.value, edited = 1, edited_at = datetime('now')";
+    u.Parameters.AddWithValue("@t", body.EntityType);
+    u.Parameters.AddWithValue("@k", body.KeyJson);
+    u.Parameters.AddWithValue("@a", body.Attr);
+    u.Parameters.AddWithValue("@v", (object?)oldValue ?? DBNull.Value);
+    u.ExecuteNonQuery();
+    return Results.Json(new { ok = true, revertedTo = oldValue });
+});
+
+// ---- Create a brand-new item by cloning an existing one (server + client rows + fresh client_text name/
+// description entries) with a new id/level and new display text -- see findings/new-item-creation.md for
+// why cloning a real row, rather than hand-building one from a blank form, is what's actually implemented
+// here: it's the only way to guarantee every required/default-value field the schema demands is present
+// without this project re-deriving that rule set (bns-data-gui doesn't load the TableDefs schema itself).
+app.MapPost("/api/items/{family}/duplicate", async (string family, DuplicateItemRequest body) =>
+{
+    if (!Families.TryGetValue(family, out var fc)) return Results.NotFound(new { error = "unknown family" });
+    if (string.IsNullOrWhiteSpace(body.Name)) return Results.BadRequest(new { error = "name is required" });
+    using var conn = OpenDb();
+
+    long templateServerRow, templateClientRow;
+    using (var cmd = conn.CreateCommand())
+    {
+        cmd.CommandText = $"SELECT _row FROM \"{fc.ServerTable}\" WHERE id=@id AND level=@level LIMIT 1";
+        cmd.Parameters.AddWithValue("@id", body.TemplateId);
+        cmd.Parameters.AddWithValue("@level", body.TemplateLevel);
+        var result = cmd.ExecuteScalar();
+        if (result == null) return Results.NotFound(new { error = "template item not found (server side)" });
+        templateServerRow = (long)result;
+    }
+    using (var cmd = conn.CreateCommand())
+    {
+        cmd.CommandText = $"SELECT _row FROM \"{fc.ClientTable}\" WHERE id=@id AND level=@level LIMIT 1";
+        cmd.Parameters.AddWithValue("@id", body.TemplateId);
+        cmd.Parameters.AddWithValue("@level", body.TemplateLevel);
+        var result = cmd.ExecuteScalar();
+        if (result == null) return Results.NotFound(new { error = "template item not found (client side)" });
+        templateClientRow = (long)result;
+    }
+
+    var newId = body.NewId ?? NextFreeItemId(conn, fc);
+    var newLevel = body.NewLevel ?? 1;
+
+    // The client's item library keys rows by (id, level) across ALL families as one keyspace --
+    // a duplicate pair means the ORIGINAL row wins and the new one is silently ignored in-game
+    // (bnsre RE, in-game verified). So the collision check must span every family's tables, not
+    // just the one being inserted into.
+    foreach (var (otherFamily, ofc) in Families)
+    {
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = $"SELECT COUNT(*) FROM \"{ofc.ServerTable}\" WHERE id=@id AND level=@level " +
+                              $"UNION ALL SELECT COUNT(*) FROM \"{ofc.ClientTable}\" WHERE id=@id AND level=@level";
+            cmd.Parameters.AddWithValue("@id", newId);
+            cmd.Parameters.AddWithValue("@level", newLevel);
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+                if (r.GetInt64(0) > 0)
+                    return Results.BadRequest(new { error = $"id {newId} level {newLevel} already exists in the {otherFamily} family -- the client item library keys rows by (id, level) as one shared keyspace, and the original row always wins" });
+        }
+    }
+
+    var itemAlias = $"Custom_{family}_{newId}";
+    var nameAlias = $"Item.Name2.Custom_{newId}";
+    var descAlias = $"Item.Desc2.Custom_{newId}";
+
+    long nextAutoId;
+    using (var cmd = conn.CreateCommand())
+    {
+        cmd.CommandText = "SELECT COALESCE(MAX(CAST(\"auto-id\" AS INTEGER)), 0) + 1 FROM client_text";
+        nextAutoId = (long)cmd.ExecuteScalar()!;
+    }
+    async Task InsertText(string alias, string text)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "INSERT INTO client_text (\"auto-id\", alias, text) VALUES (@a, @al, @t)";
+        cmd.Parameters.AddWithValue("@a", nextAutoId++);
+        cmd.Parameters.AddWithValue("@al", alias);
+        cmd.Parameters.AddWithValue("@t", text);
+        await cmd.ExecuteNonQueryAsync();
+    }
+    await InsertText(nameAlias, body.Name!);
+    await InsertText(descAlias, body.Description ?? "");
+
+    var (okClient, _, errClient) = await CloneRow(conn, fc.ClientTable, templateClientRow, new Dictionary<string, object?>
+    {
+        ["id"] = newId.ToString(), ["level"] = newLevel.ToString(), ["alias"] = itemAlias,
+        ["name2"] = nameAlias, ["description2"] = descAlias,
+    });
+    if (!okClient) return Results.BadRequest(new { error = "client clone failed: " + errClient });
+
+    var (okServer, _, errServer) = await CloneRow(conn, fc.ServerTable, templateServerRow, new Dictionary<string, object?>
+    {
+        ["id"] = newId.ToString(), ["level"] = newLevel.ToString(), ["alias"] = itemAlias,
+    });
+    if (!okServer) return Results.BadRequest(new { error = "server clone failed: " + errServer });
+
+    // items_resolved is a materialized snapshot, not a live view -- refresh it so the new item is
+    // immediately findable via the Items tab's search, not just directly by id/level.
+    await RunProcess(AppConfig.XmlLoaderExe, new[] { "script", AppConfig.DbPath, AppConfig.ItemsResolvedScriptPath });
+
+    return Results.Json(new
+    {
+        ok = true, family, id = newId, level = newLevel, alias = itemAlias,
+        touchedTables = new[] { "client_text", fc.ClientTable, fc.ServerTable, "items_resolved" },
+    });
+});
+
+// ---- Generic "create a new row by cloning an existing one" for a reference target that isn't an item
+// family (e.g. item-brand's underlying table) -- reuses the same CloneRow() helper the item-duplicate
+// flow already trusts, just addressed by raw table name instead of a curated FamilyConfig. Always sets a
+// fresh "alias" (the column every ref-typed field's autocomplete is keyed on), leaves every other column
+// as a verbatim copy of the template row -- same "clone a known-good row rather than build one from a
+// blank form" reasoning as duplicate-item (see findings/new-item-creation.md).
+app.MapPost("/api/tables/{table}/clone-row", async (string table, CloneRowRequest body) =>
+{
+    if (!IsKnownPrefix(table)) return Results.NotFound(new { error = "unknown table" });
+    if (string.IsNullOrWhiteSpace(body.Alias)) return Results.BadRequest(new { error = "alias is required" });
+    using var conn = OpenDb();
+
+    var cols = GetEditableColumns(conn, table);
+    if (!cols.Contains("alias")) return Results.BadRequest(new { error = $"{table} has no alias column" });
+
+    using (var checkCmd = conn.CreateCommand())
+    {
+        checkCmd.CommandText = $"SELECT COUNT(*) FROM \"{table}\" WHERE alias = @a";
+        checkCmd.Parameters.AddWithValue("@a", body.Alias);
+        if ((long)checkCmd.ExecuteScalar()! > 0)
+            return Results.BadRequest(new { error = $"alias '{body.Alias}' already exists in {table}" });
+    }
+
+    var (ok, newRow, error) = await CloneRow(conn, table, body.TemplateRow, new Dictionary<string, object?>
+    {
+        ["alias"] = body.Alias,
+    });
+    if (!ok) return Results.BadRequest(new { error });
+    return Results.Json(new { ok = true, row = newRow, alias = body.Alias });
+});
+
+// ---- Export the server-side row change into the working D:\server-files copy (real gameplay effect) ----
+app.MapPost("/api/save-server/{family}", async (string family) =>
+{
+    if (!Families.TryGetValue(family, out var fc)) return Results.NotFound(new { error = "unknown family" });
+    using var conn = OpenDb();
+    var (ok, output, exportedTo) = await ExportTable(conn, fc.ServerTable, AppConfig.ServerWorkingTree, AppConfig.ServerSourceRoot);
+    return Results.Json(new { ok, output, exportedTo });
+});
+
+// ---- Rebuild client datafile.bin/localfile.bin (display name/description only, see README) ----
+app.MapPost("/api/build-client", async () =>
+{
+    using var conn = OpenDb();
+    // Bulk-export EVERY client table from SQLite into the working tree first -- building from the
+    // one-time-seeded tree alone would silently drop every client-side overlay change (found the
+    // hard way: a rebuild that only refreshed client_text produced dats with none of the resolved
+    // conflict values). export-tree is one process for ~850 tables (~25s).
+    var (exportOk, exportOutput) = await RunProcess(AppConfig.XmlLoaderExe,
+        new[] { "export-tree", AppConfig.DbPath, AppConfig.ClientSourceRoot, Path.Combine(AppConfig.ClientWorkingTree, "tables") });
+    if (!exportOk)
+        return Results.Json(new { ok = false, stage = "export", output = exportOutput });
+
+    // The repack templates are PURE BUILD ARTIFACTS, not long-lived state: refresh every loose file
+    // from the real client's own unpacked dats first (the DB only tracks the datafile tables +
+    // quest files; contextscript/engine/config statics exist nowhere else and must be carried over
+    // verbatim). Re-seeding each build also makes stale or corrupted template files structurally
+    // impossible -- the 2026-08-24 crash hunt found 2,331 template files from the original seeding
+    // missing their leading '<' (an old BXML-conversion artifact), which broke the alias harvest
+    // and shipped garbage into xml.dat.
+    var reseedNotes = new List<string>();
+    foreach (var (src, dst) in new[]
+                 {
+                     (AppConfig.ClientQuestSourceRoot, AppConfig.DatXmlTemplateDir),
+                     (AppConfig.OriginalLocalDatFiles, AppConfig.DatLocalTemplateDir),
+                 })
+    {
+        if (!Directory.Exists(src))
+        {
+            // A missing reseed source must degrade to "template keeps its current loose files",
+            // not a 500 -- the trees this reads from are workspace copies, not install-critical.
+            reseedNotes.Add($"skipped reseed (source missing): {src}");
+            continue;
+        }
+        ReseedTree(src, dst);
+    }
+
+    // Quest files need NO export pass: writeback-quest.rb surgically edits the quest XMLs ON DISK
+    // in the real client's xml.dat.files tree, and the re-seed above copies those (edited) files
+    // into the template verbatim. Routing them through the DB's raw_content blobs instead exposed
+    // a blob-export defect (first char of BOM-less blobs lost on read-back) that shipped malformed
+    // quest files; the disk-copy path is byte-exact by construction.
+
+    Directory.CreateDirectory(AppConfig.ClientBuildOutputDir);
+    var outDatafile = Path.Combine(AppConfig.ClientBuildOutputDir, "datafile.bin");
+    var outLocalfile = Path.Combine(AppConfig.ClientBuildOutputDir, "localfile.bin");
+    var (buildOk, buildOutput) = await RunProcess(AppConfig.DatafileBuilderExe, new[]
+    {
+        "build", AppConfig.ClientWorkingTree, AppConfig.DefsPath, AppConfig.ClientVersion,
+        AppConfig.LocalfileManifest, outDatafile, outLocalfile,
+        // aliasExtraRoot: quest etc. only exist as loose XML inside xml.dat -- a correct datafile
+        // build needs their aliases even though they're not datafile tables (see builder's
+        // HarvestAliases). aliasLocalDatRoot: the local.dat loose tree completes the alias universe.
+        // aliasServerRoot: dungeon proper-case alias merge only (client's own aliases corrupted).
+        AppConfig.DatXmlTemplateDir, AppConfig.CompressedTypesManifest, AppConfig.DatLocalTemplateDir,
+        AppConfig.ServerFilesRoot,
+    });
+    if (!buildOk)
+        return Results.Json(new { ok = false, stage = "build", exportOutput, buildOutput });
+
+    // Repack into real, deployable xml.dat/local.dat -- verified 2026-08-23 with a byte-identical
+    // unpack->repack->unpack round trip against the real installed client's own files. Overwrite the two
+    // .bin files in the persistent template dirs (everything else in them is the real client's other loose
+    // xml.dat/local.dat entries, untouched) then repack each in place.
+    File.Copy(outDatafile, Path.Combine(AppConfig.DatXmlTemplateDir, "datafile.bin"), overwrite: true);
+    File.Copy(outLocalfile, Path.Combine(AppConfig.DatLocalTemplateDir, "localfile.bin"), overwrite: true);
+    var (xmlRepackOk, xmlRepackOutput) = await RunProcess(AppConfig.BnsDatCliExe, new[] { "repack", AppConfig.DatXmlTemplateDir });
+    var (localRepackOk, localRepackOutput) = await RunProcess(AppConfig.BnsDatCliExe, new[] { "repack", AppConfig.DatLocalTemplateDir });
+    var repackOk = xmlRepackOk && localRepackOk;
+    var outXmlDat = AppConfig.DatXmlTemplateDir.Replace(".files", "");
+    var outLocalDat = AppConfig.DatLocalTemplateDir.Replace(".files", "");
+
+    return Results.Json(new
+    {
+        ok = repackOk,
+        stage = repackOk ? "done" : "repack",
+        reseedNotes,
+        exportOutput,
+        buildOutput,
+        xmlRepackOutput,
+        localRepackOutput,
+        outDatafile,
+        outLocalfile,
+        outXmlDat = repackOk ? outXmlDat : null,
+        outLocalDat = repackOk ? outLocalDat : null,
+    });
+});
+
+// ---- Client build status + deploy-to-game -----------------------------------------------------
+// "Rebuild client" only produces dat-template\xml.dat / local.dat; installing them into the live
+// game folder used to be a manual copy-paste step. These close that gap: status reports what is
+// built and whether the game folder already carries exactly that build (content compare), deploy
+// backs the current game pair up ONCE (.zcode-bak, so the pre-tooling originals survive any
+// number of deploys) then installs the fresh pair, and action=restore rolls the backup back.
+
+app.MapGet("/api/client-build-status", () =>
+{
+    var pairs = BuildDeployPairs();
+    var items = new List<object>();
+    foreach (var (name, built, game) in pairs)
+    {
+        var hasBuilt = File.Exists(built);
+        var hasGame = File.Exists(game);
+        items.Add(new
+        {
+            name,
+            builtPath = built,
+            builtSize = hasBuilt ? new FileInfo(built).Length : 0,
+            builtAt = hasBuilt ? new FileInfo(built).LastWriteTime.ToString("yyyy-MM-dd HH:mm") : null,
+            gamePath = game,
+            installed = hasBuilt && hasGame && FileHash(built) == FileHash(game),
+            backupExists = File.Exists(game + ".zcode-bak"),
+        });
+    }
+    return Results.Json(new { ok = true, items });
+});
+
+app.MapPost("/api/deploy-client", (string? action) =>
+{
+    var restore = action == "restore";
+    var pairs = BuildDeployPairs();
+    var results = new List<object>();
+    var allOk = true;
+    foreach (var (name, built, game) in pairs)
+    {
+        try
+        {
+            if (restore)
+            {
+                var bak = game + ".zcode-bak";
+                if (!File.Exists(bak))
+                {
+                    allOk = false;
+                    results.Add(new { name, ok = false, error = "no backup exists" });
+                    continue;
+                }
+                File.Copy(bak, game, overwrite: true);
+                results.Add(new { name, ok = true, detail = "backup restored" });
+            }
+            else
+            {
+                if (!File.Exists(built))
+                {
+                    allOk = false;
+                    results.Add(new { name, ok = false, error = "not built yet (run Rebuild client first)" });
+                    continue;
+                }
+                if (File.Exists(game) && !File.Exists(game + ".zcode-bak"))
+                    File.Copy(game, game + ".zcode-bak"); // first deploy keeps the pre-tooling original
+                File.Copy(built, game, overwrite: true);
+                results.Add(new { name, ok = true, detail = $"installed ({new FileInfo(game).Length:N0} bytes)" });
+            }
+        }
+        catch (Exception ex)
+        {
+            allOk = false;
+            results.Add(new { name, ok = false, error = ex.Message });
+        }
+    }
+    return Results.Json(new { ok = allOk, results });
+});
+
+(string name, string built, string game)[] BuildDeployPairs() => new[]
+{
+    ("xml.dat", AppConfig.DatXmlTemplateDir.Replace(".files", ""), AppConfig.GameXmlDatPath),
+    ("local.dat", AppConfig.DatLocalTemplateDir.Replace(".files", ""), AppConfig.GameLocalDatPath),
+};
+
+string FileHash(string path)
+{
+    using var md5 = System.Security.Cryptography.MD5.Create();
+    using var fs = File.OpenRead(path);
+    return Convert.ToHexString(md5.ComputeHash(fs));
+}
+
+// ================================================================================================
+// Generic table browser -- covers every table loaded from D:\server-files (702) and the real client's
+// own xml.dat/local.dat dump (865), not just the curated items_resolved view above. Same generic
+// schema-discovered field-editor pattern as the item editor, just addressed by table name + `_row`
+// instead of the items view's (family, id, level).
+// ================================================================================================
+
+bool IsKnownPrefix(string table) => table.StartsWith("server_") || table.StartsWith("client_") || table.StartsWith("config_");
+
+(string workingTree, string sourceRoot)? WorkingTreeFor(string table)
+{
+    if (table.StartsWith("server_")) return (AppConfig.ServerWorkingTree, AppConfig.ServerSourceRoot);
+    if (table.StartsWith("client_")) return (Path.Combine(AppConfig.ClientWorkingTree, "tables"), AppConfig.ClientSourceRoot);
+    return null; // config_ tables: no working tree wired up yet (see README)
+}
+
+// ---- List tables ----
+app.MapGet("/api/tables", (string? search) =>
+{
+    using var conn = OpenDb();
+    using var cmd = conn.CreateCommand();
+    cmd.CommandText = "SELECT name FROM sqlite_master WHERE type='table' AND (name LIKE 'server_%' OR name LIKE 'client_%' OR name LIKE 'config_%' OR name LIKE 'xmldat_%')" +
+        (string.IsNullOrWhiteSpace(search) ? "" : " AND name LIKE @q") + " ORDER BY name";
+    if (!string.IsNullOrWhiteSpace(search)) cmd.Parameters.AddWithValue("@q", "%" + search + "%");
+    var names = new List<string>();
+    using (var reader = cmd.ExecuteReader())
+        while (reader.Read()) names.Add(reader.GetString(0));
+
+    // The DB now holds ~19k tables; COUNT(*) on every one (full scans on unindexed tables) made
+    // this endpoint take minutes. Only compute row counts when the search narrowed the candidate
+    // list to something sane; otherwise return rows = -1 ("not counted").
+    var results = new List<object>();
+    if (names.Count <= 200)
+    {
+        foreach (var name in names)
+        {
+            using var countCmd = conn.CreateCommand();
+            countCmd.CommandText = $"SELECT COUNT(*) FROM \"{name}\"";
+            results.Add(new { name, prefix = name.Split('_')[0], rows = (long)countCmd.ExecuteScalar()! });
+        }
+    }
+    else
+    {
+        foreach (var name in names)
+            results.Add(new { name, prefix = name.Split('_')[0], rows = -1L });
+    }
+    return Results.Json(results);
+});
+
+// ---- Raw (blob) tables: the nested-XML families loaded as single-blob tables (quests,
+// contextscript, tutorial/skill-training sequences, summoned-sequence). The dat build re-seeds
+// its templates from the REAL files on disk, so saving writes BOTH the DB blob and the source
+// file -- otherwise the next rebuild would silently ship the pre-edit content again.
+app.MapGet("/api/raw-table/{table}", (string table) =>
+{
+    if (!table.StartsWith("xmldat_")) return Results.BadRequest(new { error = "raw tables are xmldat_*" });
+    using var conn = OpenDb();
+    string? src = GetSourcePath(conn, table);
+    string? content = null;
+    using (var cmd = conn.CreateCommand())
+    {
+        cmd.CommandText = $"SELECT raw_content FROM \"{table}\" WHERE _row = 1";
+        using var r = cmd.ExecuteReader();
+        if (r.Read()) content = r.IsDBNull(0) ? null : r.GetString(0);
+    }
+    return content == null
+        ? Results.NotFound(new { error = "not a raw table or empty" })
+        : Results.Json(new { table, sourcePath = src, content });
+});
+
+app.MapPut("/api/raw-table/{table}", (string table, RawTableEditRequest body) =>
+{
+    if (!table.StartsWith("xmldat_")) return Results.BadRequest(new { error = "raw tables are xmldat_*" });
+    if (body.Content == null) return Results.BadRequest(new { error = "content required" });
+    using var conn = OpenDb();
+    var src = GetSourcePath(conn, table);
+    if (src == null) return Results.NotFound(new { error = "no source_path recorded" });
+
+    using (var tx = conn.BeginTransaction())
+    {
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.Transaction = tx;
+            cmd.CommandText = $"UPDATE \"{table}\" SET raw_content = @c WHERE _row = 1";
+            cmd.Parameters.AddWithValue("@c", body.Content);
+            if (cmd.ExecuteNonQuery() != 1)
+                return Results.NotFound(new { error = "no blob row" });
+        }
+        tx.Commit();
+    }
+    // Write the real file too: utf-8 BOM like the originals, no trailing-newline games.
+    // The XML must parse -- refuse to write anything System.Xml would reject at repack time.
+    try
+    {
+        var doc = new System.Xml.XmlDocument();
+        doc.LoadXml(body.Content);
+    }
+    catch (Exception e)
+    {
+        return Results.BadRequest(new { error = $"not well-formed XML: {e.Message}" });
+    }
+    System.Text.Encoding? detected = null;
+    try
+    {
+        var probe = File.ReadAllBytes(src);
+        if (probe.Length >= 2 && probe[0] == 0xFF && probe[1] == 0xFE) detected = System.Text.Encoding.Unicode;
+    }
+    catch { }
+    File.WriteAllText(src, body.Content, detected ?? new System.Text.UTF8Encoding(true));
+    return Results.Json(new { ok = true, sourcePath = src });
+});
+
+// ---- Browse a table's rows (compact preview columns, paginated) ----
+app.MapGet("/api/tables/{table}/rows", (string table, string? search, int? offset, int? limit) =>
+{
+    if (!IsKnownPrefix(table)) return Results.NotFound(new { error = "unknown table" });
+    using var conn = OpenDb();
+
+    var allCols = GetEditableColumns(conn, table); // excludes _row/_attr_order/_close_space
+    if (allCols.Count == 0) return Results.NotFound(new { error = "table not found or has no columns" });
+    var previewCols = allCols.Take(6).ToList();
+    var searchCols = allCols.Take(15).ToList(); // cap -- some tables have 200+ columns
+
+    var take = Math.Clamp(limit ?? 100, 1, 500);
+    var skip = Math.Max(offset ?? 0, 0);
+    var hasSearch = !string.IsNullOrWhiteSpace(search);
+    var whereClause = hasSearch ? "WHERE " + string.Join(" OR ", searchCols.Select(c => $"\"{c}\" LIKE @q")) : "";
+
+    long total;
+    using (var countCmd = conn.CreateCommand())
+    {
+        countCmd.CommandText = $"SELECT COUNT(*) FROM \"{table}\" {whereClause}";
+        if (hasSearch) countCmd.Parameters.AddWithValue("@q", "%" + search + "%");
+        total = (long)countCmd.ExecuteScalar()!;
+    }
+
+    using var cmd = conn.CreateCommand();
+    var selectCols = string.Join(", ", new[] { "_row" }.Concat(previewCols).Select(c => $"\"{c}\""));
+    cmd.CommandText = $"SELECT {selectCols} FROM \"{table}\" {whereClause} ORDER BY _row LIMIT @take OFFSET @skip";
+    if (hasSearch) cmd.Parameters.AddWithValue("@q", "%" + search + "%");
+    cmd.Parameters.AddWithValue("@take", take);
+    cmd.Parameters.AddWithValue("@skip", skip);
+
+    var rows = new List<object>();
+    using (var reader = cmd.ExecuteReader())
+    {
+        while (reader.Read())
+        {
+            var row = new Dictionary<string, object?> { ["_row"] = reader.GetInt64(0) };
+            for (int i = 0; i < previewCols.Count; i++)
+                row[previewCols[i]] = reader.IsDBNull(i + 1) ? null : reader.GetValue(i + 1);
+            rows.Add(row);
+        }
+    }
+    return Results.Json(new { table, total, offset = skip, limit = take, previewCols, rows });
+});
+
+// ---- Full row detail ----
+app.MapGet("/api/tables/{table}/rows/{row:long}", (string table, long row) =>
+{
+    if (!IsKnownPrefix(table)) return Results.NotFound(new { error = "unknown table" });
+    using var conn = OpenDb();
+    using var cmd = conn.CreateCommand();
+    cmd.CommandText = $"SELECT * FROM \"{table}\" WHERE _row = @row";
+    cmd.Parameters.AddWithValue("@row", row);
+    using var reader = cmd.ExecuteReader();
+    if (!reader.Read()) return Results.NotFound(new { error = "row not found" });
+
+    var fields = new Dictionary<string, object?>();
+    for (int i = 0; i < reader.FieldCount; i++)
+    {
+        var colName = reader.GetName(i);
+        if (colName is "_row" or "_attr_order" or "_close_space") continue;
+        fields[colName] = reader.IsDBNull(i) ? null : reader.GetValue(i);
+    }
+    var schemaTable = ResolveSchemaTableName(table, SchemaGraphInstance);
+    var fieldTypes = schemaTable != null ? FieldTypesFor(schemaTable, fields.Keys, SchemaGraphInstance) : new();
+    return Results.Json(new { table, row, fields, fieldTypes, schemaTable });
+});
+
+// ---- Per-table field types: family name for items (e.g. "weapon" -- already the exact schema name), or a
+// real SQLite table name for the generic browser (resolved to a schema name server-side so the frontend
+// never needs its own copy of ResolveSchemaTableName's normalization rules).
+app.MapGet("/api/field-types/{table}", (string table) =>
+{
+    var schemaTable = Families.ContainsKey(table) ? table : ResolveSchemaTableName(table, SchemaGraphInstance);
+    if (schemaTable == null || !SchemaGraphInstance.Tables.TryGetValue(schemaTable, out var byAttr))
+        return Results.Json(new Dictionary<string, object>());
+    var result = new Dictionary<string, object>();
+    foreach (var (attr, info) in byAttr)
+        result[attr] = new { kind = info.Kind, options = info.Options, refTable = info.RefTable };
+    return Results.Json(result);
+});
+
+// ---- Reference-field autocomplete: given a TableDefs schema table name (e.g. "item", "item-brand"), find
+// SQLite tables in this dataset that look like a match (prefix/suffix-stripped, dash/underscore-insensitive)
+// and return their "alias" column values -- ref/tref-typed columns store the target row's alias string, not
+// a numeric id (confirmed via bns-datafile-builder's own alias-harvest-and-resolve pass in Dump()).
+// Deliberately fuzzy and multi-candidate: the "item" schema table alone spans client_weapon/client_accessory/
+// client_gem/client_costume/client_grocery, so one alias list per matching table is more useful than a single
+// exact hit. Note this is the FORWARD direction (schema name -> SQLite tables) and is a different lookup from
+// ResolveSchemaTableName(), which is the best-effort REVERSE mapping (SQLite table -> schema name) used by the
+// row-detail endpoints. The two are complementary, not duplicates -- neither subsumes the other.
+app.MapGet("/api/ref-options/{refTable}", (string refTable, string? q, int? limit) =>
+{
+    using var conn = OpenDb();
+    var take = Math.Clamp(limit ?? 200, 1, 500);
+    var candidateTables = FindCandidateTables(conn, refTable);
+    // Distribute the take limit fairly across every candidate table instead of letting the first one consume
+    // the whole budget -- otherwise a refTable like "item" (5 candidate tables) could return 200/200 aliases
+    // from client_weapon alone, with client_accessory/gem/costume/grocery never represented at all.
+    var perCandidateTake = candidateTables.Count > 0 ? Math.Max(1, take / candidateTables.Count) : take;
+
+    var hasSearch = !string.IsNullOrWhiteSpace(q);
+    var results = new List<object>();
+    foreach (var table in candidateTables)
+    {
+        var cols = GetEditableColumns(conn, table);
+        if (!cols.Contains("alias")) continue;
+        // alias + id (+ level for item families) so the UI can show both sides of the reference
+        // and the user can find a row by typing either. Matches on alias OR id.
+        var hasId = cols.Contains("id");
+        var hasLevel = cols.Contains("level");
+        var selectList = hasId
+            ? (hasLevel ? "alias, id, level" : "alias, id, CAST(NULL AS TEXT) AS level")
+            : "alias, CAST(NULL AS TEXT) AS id, CAST(NULL AS TEXT) AS level";
+        var whereList = hasSearch
+            ? (hasId ? "WHERE (alias LIKE @q OR CAST(id AS TEXT) LIKE @q)" : "WHERE alias LIKE @q")
+            : "WHERE alias IS NOT NULL";
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = $"SELECT {selectList} FROM \"{table}\" {whereList} ORDER BY alias LIMIT @take";
+        if (hasSearch) cmd.Parameters.AddWithValue("@q", "%" + q + "%");
+        cmd.Parameters.AddWithValue("@take", perCandidateTake);
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            if (reader.IsDBNull(0)) continue;
+            results.Add(new
+            {
+                table,
+                alias = reader.GetString(0),
+                id = reader.IsDBNull(1) ? null : reader.GetValue(1)?.ToString(),
+                level = reader.IsDBNull(2) ? null : reader.GetValue(2)?.ToString(),
+            });
+        }
+    }
+    return Results.Json(results.Take(take));
+});
+
+// ---- Resolve a ref-typed field's current value (an alias string) to the actual table+row it lives in,
+// so the frontend can jump straight to it. Reuses the same best-effort candidate-table matching as
+// /api/ref-options -- tries each candidate table in score order, returns the first one that actually has
+// a row with this alias.
+app.MapGet("/api/resolve-ref", (string refTable, string? alias) =>
+{
+    if (string.IsNullOrWhiteSpace(alias)) return Results.BadRequest(new { error = "alias is required" });
+    using var conn = OpenDb();
+    foreach (var table in FindCandidateTables(conn, refTable))
+    {
+        var cols = GetEditableColumns(conn, table);
+        if (!cols.Contains("alias")) continue;
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = $"SELECT _row FROM \"{table}\" WHERE alias = @a LIMIT 1";
+        cmd.Parameters.AddWithValue("@a", alias);
+        var result = cmd.ExecuteScalar();
+        if (result != null) return Results.Json(new { ok = true, table, row = (long)result });
+    }
+    return Results.Json(new { ok = false });
+});
+
+// ---- Reverse-ref ("Referenced by") lookup: for a row's own alias, find every other real row across the
+// dataset whose ref-typed column (per the schema graph's reverseRefs index) points at it. schemaTable is
+// the entity-level schema name to look up reverse refs FOR -- pass "item" for any of the 5 item families
+// (they all share one id/alias space per the schema -- see findings/table-relationship-graph.md's "item"
+// entity-candidate entry), or the row's own resolved schemaTable field otherwise (npc/faction/effect/...).
+// Scans EVERY candidate SQLite table a source schema name resolves to (not just the first), with a 5-row
+// preview per (table, attr) pair -- this is a UI panel, not an export.
+app.MapGet("/api/related", (string schemaTable, string alias) =>
+{
+    if (string.IsNullOrWhiteSpace(alias)) return Results.BadRequest(new { error = "alias is required" });
+    using var conn = OpenDb();
+    var results = new List<object>();
+    if (!SchemaGraphInstance.ReverseRefs.TryGetValue(schemaTable, out var refs)) return Results.Json(results);
+
+    var candidateCache = new Dictionary<string, List<string>>();
+    // Dedup on the resolved (sqliteTable, attr) pair: the same real pair can be reached from multiple raw
+    // schema edges (inheritance re-emits a shared field once per subtable), and a schema name can resolve
+    // to MULTIPLE real candidate tables (e.g. "weapon" -> server_weapondata_default AND
+    // server_weapondata_live) -- querying only the first candidate silently missed _live, the table the
+    // Items editor actually writes to.
+    var seenPairs = new HashSet<(string table, string attr)>();
+    var pairs = new List<(string sourceSchemaTable, string sqliteTable, string attr)>();
+    foreach (var r in refs)
+    {
+        if (!candidateCache.TryGetValue(r.SourceTable, out var candidates))
+            candidateCache[r.SourceTable] = candidates = FindCandidateTables(conn, r.SourceTable);
+        foreach (var sqliteTable in candidates)
+        {
+            var cols = GetEditableColumns(conn, sqliteTable);
+            if (!cols.Contains(r.Attr)) continue;
+            if (!seenPairs.Add((sqliteTable, r.Attr))) continue;
+            pairs.Add((r.SourceTable, sqliteTable, r.Attr));
+        }
+    }
+
+    // Counting each (table, attr) pair with its own `SELECT COUNT(*) ... WHERE attr = @a` means one full
+    // table scan PER ATTR (these ref columns are unindexed), and scanning all candidates -- not just the
+    // first -- multiplied that badly (585 pairs, but only 73 distinct tables). Batch every attr of one table
+    // into a single `SELECT SUM(attr1 = @a), SUM(attr2 = @a), ...` so each table is scanned once, not once
+    // per attr. Chunked well under SQLite's result-column limit. Counts land in countByPair; the results are
+    // still emitted in the original `pairs` order so the panel's ordering is unchanged.
+    var countByPair = new Dictionary<(string table, string attr), long>();
+    foreach (var group in pairs.GroupBy(p => p.sqliteTable))
+    {
+        foreach (var chunk in group.Select(p => p.attr).Chunk(100))
+        {
+            using var countCmd = conn.CreateCommand();
+            var sums = string.Join(", ", chunk.Select(a => $"SUM(\"{a}\" = @a)"));
+            countCmd.CommandText = $"SELECT {sums} FROM \"{group.Key}\"";
+            countCmd.Parameters.AddWithValue("@a", alias);
+            using var reader = countCmd.ExecuteReader();
+            if (!reader.Read()) continue;
+            for (var i = 0; i < chunk.Length; i++)
+                countByPair[(group.Key, chunk[i])] = reader.IsDBNull(i) ? 0 : reader.GetInt64(i);
+        }
+    }
+
+    foreach (var (sourceSchemaTable, sqliteTable, attr) in pairs)
+    {
+        var count = countByPair.TryGetValue((sqliteTable, attr), out var c) ? c : 0;
+        if (count == 0) continue;
+
+        var cols = GetEditableColumns(conn, sqliteTable);
+        var hasAlias = cols.Contains("alias");
+        var preview = new List<object>();
+        using (var cmd = conn.CreateCommand())
+        {
+            var selectCols = hasAlias ? "_row, alias" : "_row";
+            cmd.CommandText = $"SELECT {selectCols} FROM \"{sqliteTable}\" WHERE \"{attr}\" = @a LIMIT 5";
+            cmd.Parameters.AddWithValue("@a", alias);
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+                preview.Add(new { row = reader.GetInt64(0), alias = hasAlias && !reader.IsDBNull(1) ? reader.GetString(1) : null });
+        }
+        results.Add(new { sourceSchemaTable, sqliteTable, attr, count, preview });
+    }
+    return Results.Json(results);
+});
+
+// ---- Find the first candidate table (in the same FindCandidateTables order every other ref-typed endpoint
+// uses) that actually has an alias column and at least one row, along with a real template row/alias to
+// clone from -- used by the "create new referenced row" button so it picks the exact same table jumpToRef
+// would land on for an alias in this refTable, instead of independently guessing via /api/ref-options's
+// combined, fairly-distributed result list (which no longer reliably starts with a single table's rows).
+app.MapGet("/api/ref-template/{refTable}", (string refTable) =>
+{
+    using var conn = OpenDb();
+    foreach (var table in FindCandidateTables(conn, refTable))
+    {
+        var cols = GetEditableColumns(conn, table);
+        if (!cols.Contains("alias")) continue;
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = $"SELECT _row, alias FROM \"{table}\" WHERE alias IS NOT NULL ORDER BY _row LIMIT 1";
+        using var reader = cmd.ExecuteReader();
+        if (reader.Read())
+            return Results.Json(new { ok = true, table, row = reader.GetInt64(0), alias = reader.GetString(1) });
+    }
+    return Results.Json(new { ok = false });
+});
+
+// ---- Update a row's fields generically ----
+app.MapPut("/api/tables/{table}/rows/{row:long}", (string table, long row, Dictionary<string, string?> fields) =>
+{
+    if (!IsKnownPrefix(table)) return Results.NotFound(new { error = "unknown table" });
+    using var conn = OpenDb();
+    var allowedCols = GetEditableColumns(conn, table);
+    if (allowedCols.Count == 0) return Results.NotFound(new { error = "table not found" });
+
+    foreach (var col in fields.Keys)
+        if (!allowedCols.Contains(col))
+            return Results.BadRequest(new { error = $"unknown column: {col}" });
+    if (fields.Count == 0) return Results.Json(new { ok = true });
+
+    using var cmd = conn.CreateCommand();
+    var setClauses = new List<string>();
+    int p = 0;
+    foreach (var (col, val) in fields)
+    {
+        var pname = $"@p{p++}";
+        setClauses.Add($"\"{col}\" = {pname}");
+        cmd.Parameters.AddWithValue(pname, (object?)val ?? DBNull.Value);
+    }
+    cmd.CommandText = $"UPDATE \"{table}\" SET {string.Join(", ", setClauses)} WHERE _row = @row";
+    cmd.Parameters.AddWithValue("@row", row);
+    var affected = cmd.ExecuteNonQuery();
+    return affected == 0 ? Results.NotFound(new { error = "row not found" }) : Results.Json(new { ok = true });
+});
+
+// ---- Export a table back into its working tree (server_* -> D:\server-files copy, real gameplay effect;
+// client_* -> the client tables-root, staged for the next "Rebuild client files" run) ----
+app.MapPost("/api/tables/{table}/export", async (string table) =>
+{
+    if (!IsKnownPrefix(table)) return Results.NotFound(new { error = "unknown table" });
+    var wt = WorkingTreeFor(table);
+    if (wt == null) return Results.BadRequest(new { error = "config_ tables don't have a working-tree export path wired up yet" });
+    using var conn = OpenDb();
+    var (ok, output, exportedTo) = await ExportTable(conn, table, wt.Value.workingTree, wt.Value.sourceRoot);
+    var note = table.StartsWith("client_")
+        ? "Staged in the client working tree -- run \"Rebuild client files\" to actually produce a fresh datafile.bin/localfile.bin/xml.dat/local.dat including this change."
+        : "Written directly to the working copy of D:\\server-files -- this is what GameDaemon.exe etc. read.";
+    return Results.Json(new { ok, output, exportedTo, note });
+});
+
+// ---- Icon preview: resolve an icon-typed field's stored value (a Texture2D object name, sometimes with a
+// trailing ":N") to an actual PNG, extracted on demand from the client's own CookedPC package via UModel's
+// headless CLI export -- see AppConfig.IconAtlasPackage's comment and findings/icon-asset-extraction.md for
+// how this mapping was found. Best effort: not every icon-typed field's value has been confirmed to live in
+// this one atlas package, so a miss returns 404 rather than an error -- the frontend just skips the preview.
+app.MapGet("/api/icon", async (string? name) =>
+{
+    if (string.IsNullOrWhiteSpace(name)) return Results.NotFound();
+    var objectName = name.Split(':')[0];
+    if (!System.Text.RegularExpressions.Regex.IsMatch(objectName, @"^[A-Za-z0-9_\-]+$"))
+        return Results.BadRequest(new { error = "invalid icon name" });
+
+    Directory.CreateDirectory(AppConfig.IconCacheDir);
+    var cachePath = Path.Combine(AppConfig.IconCacheDir, objectName + ".png");
+    if (!File.Exists(cachePath))
+    {
+        var (ok, output) = await RunProcess(AppConfig.UmodelExe, new[]
+        {
+            "-export", "-png", "-game=bns", $"-path={AppConfig.CookedPcDir}",
+            AppConfig.IconAtlasPackage, objectName, "Texture2D", $"-out={AppConfig.IconCacheDir}",
+        });
+        var producedPath = Path.Combine(AppConfig.IconCacheDir, AppConfig.IconAtlasPackage, "Texture2D", objectName + ".png");
+        if (!ok || !File.Exists(producedPath))
+            return Results.NotFound(new { error = "icon not found in the known atlas package", output });
+        File.Copy(producedPath, cachePath, overwrite: true);
+    }
+    return Results.File(cachePath, "image/png");
+});
+
+app.Run();
+
+record FamilyConfig(string ServerTable, string ClientTable, string? ConfigTable);
+record DuplicateItemRequest(long TemplateId, long TemplateLevel, long? NewId, long? NewLevel, string? Name, string? Description);
+record CloneRowRequest(long TemplateRow, string Alias);
+record EditRequest(string KeyJson, Dictionary<string, string?> Edits);
+record RawTableEditRequest(string? Content);
+record TextEditRequest(string Alias, string? Text);
+record ConflictResolveRequest(string EntityType, string KeyJson, string Attr, string Keep);
+record ConflictResolveAttrRequest(string EntityType, string Attr, string Keep);
+record EditRevertRequest(string EntityType, string KeyJson, string Attr);
+record FieldTypeInfo(string Kind, string[]? Options, string? RefTable);
+record ReverseRefEntry(string SourceTable, string Attr, int Repeat, bool Required);
+record SchemaGraph(Dictionary<string, Dictionary<string, FieldTypeInfo>> Tables, Dictionary<string, List<ReverseRefEntry>> ReverseRefs);

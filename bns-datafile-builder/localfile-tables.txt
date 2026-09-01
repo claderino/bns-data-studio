@@ -1,0 +1,12 @@
+# Table names that belong in localfile.bin rather than datafile.bin.
+#
+# This split is NOT recorded anywhere in the TableDefs schema (confirmed by reading
+# DatafileDefinition.cs, which loads every table definition .json into one flat, undifferentiated list --
+# nothing marks a table as "belongs in the local/text file"). Determined empirically, once, on 2026-08-22
+# via `bns-datafile-builder list <localfile.bin path>` against a real client build
+# (TableDefs_0.0.210.6668_x86 GARENA): localfile.bin contained exactly 4 tables (types 176, 248, 255, 263),
+# matched against the schema by type number to get these names. Every other table goes to datafile.bin.
+petition-faq-list
+survey
+text
+user-command
