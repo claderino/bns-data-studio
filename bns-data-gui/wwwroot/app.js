@@ -850,9 +850,23 @@ function platformRenderForms() {
   ]) + `<button class="btn btn-sm" onclick="platformVerify()">Verify (WebGate login)</button>
         <div class="faint" style="margin-top:6px">POST :6601 /session/login.json — proves the credentials work end-to-end.</div>`;
   $("#pf-grant").innerHTML = (sel ? `<div class="sub" style="margin-bottom:6px">target: <b>${esc(sel.user.loginName)}</b> (balance ${sel.deposits[0]?.balance ?? 0})</div>` : `<div class="empty">select an account above</div>`) +
-    formRows([["Amount", "pg-amount", "1000"], ["Reason", "pg-reason", "gui grant"]]) +
+    `<div style="display:flex;gap:8px;align-items:center;margin:4px 0">
+       <span class="mono" style="width:150px">Amount</span>
+       <input id="pg-amount" value="1000" style="flex:1">
+     </div>
+     <div style="display:flex;gap:8px;align-items:center;margin:4px 0">
+       <span class="mono" style="width:150px">Currency</span>
+       <select id="pg-currency" style="flex:1">
+         <option value="51" selected>51 — free NCoin (무료 신석, event/granted)</option>
+         <option value="50">50 — paid NCoin (유료 신석, purchased)</option>
+       </select>
+     </div>
+     <div style="display:flex;gap:8px;align-items:center;margin:4px 0">
+       <span class="mono" style="width:150px">Reason</span>
+       <input id="pg-reason" value="gui grant" style="flex:1">
+     </div>` +
     `<button class="btn btn-sm ${sel ? "btn-primary" : ""}" onclick="platformGrant()" ${sel ? "" : "disabled"}>Insert deposit</button>
-     <div class="faint" style="margin-top:6px">Writes a NCoin deposit row (currency 51). Restart VirtualCurrencySrv for the running service to see it.</div>`;
+     <div class="faint" style="margin-top:6px">Writes a deposit row; the balance chain is per (account, currency). Restart VirtualCurrencySrv for the running service to see it.</div>`;
   $("#pf-item").innerHTML = (sel ? `<div class="sub" style="margin-bottom:6px">receiver: <b>${esc(sel.user.loginName)}</b></div>` : `<div class="empty">select an account above</div>`) +
     `<div class="sub" style="margin:2px 0 4px">Goods catalogue <span class="faint">(GoodsDb SKU → itemdata via GameItemKey)</span></div>
      <div id="pf-goods-wrap" style="position:relative;margin-bottom:6px">
@@ -1003,8 +1017,11 @@ async function platformGrant() {
   const r = await API.send("POST", "/api/platform/grant-currency", {
     userId: platformAccount.userId,
     amount: Number(pfVal("pg-amount")), reason: pfVal("pg-reason"),
+    currency: Number(document.getElementById("pg-currency")?.value || 51),
   }).catch((e) => ({ ok: false, error: e.message }));
-  toast(r.ok ? "Deposit inserted" : "Grant failed", r.ok ? `balance ${r.previousBalance} → ${r.newBalance}. ${r.note}` : (r.error || ""), r.ok ? "ok" : "err", 9000);
+  toast(r.ok ? "Deposit inserted" : "Grant failed",
+    r.ok ? `currency ${r.currency}: balance ${r.previousBalance} → ${r.newBalance}. ${r.note}` : (r.error || ""),
+    r.ok ? "ok" : "err", 9000);
 }
 
 async function platformSendItem() {

@@ -2372,10 +2372,12 @@ app.MapPost("/api/platform/grant-currency", (GrantCurrencyRequest body) =>
 {
     if (!Guid.TryParse(body.UserId, out var uid)) return Results.Json(new { ok = false, error = "bad user id" });
     if (body.Amount is < 1 or > 1_000_000_000) return Results.Json(new { ok = false, error = "amount out of range" });
+    // Currencies registry: 50 = paid NCoin, 51 = free NCoin (findings/platform-tab-2026-09-01.md).
+    var currency = body.Currency is 50 or 51 ? body.Currency.Value : 51;
     var reason = (body.Reason ?? "gui grant").Replace("'", "''")[..Math.Min(60, (body.Reason ?? "gui grant").Length)];
     var last = SqlQuery("VirtualCurrencyDb", $"""
 SET NOCOUNT ON;
-SELECT ISNULL((SELECT TOP 1 Balance FROM Deposits WHERE UserId='{uid}' AND CurrencyId=51 ORDER BY DepositId DESC), 0);
+SELECT ISNULL((SELECT TOP 1 Balance FROM Deposits WHERE UserId='{uid}' AND CurrencyId={currency} ORDER BY DepositId DESC), 0);
 """);
     var balance = long.Parse(last[0][0]);
     var newBalance = balance + body.Amount;
@@ -2387,13 +2389,13 @@ SET NOCOUNT ON;
 INSERT INTO Deposits (UserId, CurrencyId, DepositReasonCode, Amount, Balance, IsRefundable,
     EffectiveFrom, EffectiveTo, DepositRequestFromCode, DepositRequestKey, DepositReason, Registered,
     IsPayBackAvailable, IsGifted)
-VALUES ('{uid}', 51, 2, {body.Amount}, {newBalance}, 0,
+VALUES ('{uid}', {currency}, 2, {body.Amount}, {newBalance}, 0,
     SYSDATETIMEOFFSET(), '9999-12-31 00:00:00 +09:00', 2, '{requestKey}', N'{reason}', SYSDATETIMEOFFSET(),
     0, 0);
 """);
     return Results.Json(new
     {
-        ok = affected == 1, previousBalance = balance, newBalance,
+        ok = affected == 1, currency, previousBalance = balance, newBalance,
         note = "Inserted into VirtualCurrencyDb.Deposits. The running VirtualCurrencySrv caches its ledger grid -- restart it (or the platform) before expecting the client to see the new balance.",
     });
 });
@@ -2942,7 +2944,7 @@ app.Run();
 
 record PlatformCreateRequest(string LoginName, string Password, string? UserName);
 record PlatformVerifyRequest(string LoginName, string Password);
-record GrantCurrencyRequest(string UserId, long Amount, string? Reason);
+record GrantCurrencyRequest(string UserId, long Amount, string? Reason, int? Currency);
 record SendItemRequest(string UserId, long GoodsId, int Quantity, int? GameServerId, string? CharName);
 record ResetPasswordRequest(string UserId, string NewPassword, bool? DryRun);
 // GoodsDb snapshot for the send-item picker: SKU -> bundled components, each resolved through
