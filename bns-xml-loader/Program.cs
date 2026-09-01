@@ -226,7 +226,7 @@ if (args.Length >= 1 && args[0] == "export")
 
     static int ExportTable(string dbPath, string table, string outputFile)
     {
-        using var conn = new SqliteConnection($"Data Source={dbPath}");
+        using var conn = new SqliteConnection($"Data Source={dbPath};Mode=ReadOnly");
         conn.Open();
 
         string rootElement = "table", comment = null, encodingName = "utf-8", indent = "  ", commentIndent = "  ", recordElement = "record", format = "flat";
@@ -260,25 +260,27 @@ if (args.Length >= 1 && args[0] == "export")
 
         if (format == "raw")
         {
-            string rawContent;
-            using (var cmd = conn.CreateCommand())
+            byte[] rawBytes;
+            using (var rawConn = new SqliteConnection($"Data Source={dbPath};Mode=ReadOnly"))
             {
-                // SqliteDataReader+GetString, NOT ExecuteScalar: on this DB, ExecuteScalar
-                // reproducibly returned the value with its FIRST CHARACTER dropped for these
-                // blobs ('?xml...' vs the true '<?xml...') while the identical SQL through a
-                // reader returns the correct string. Root cause inside Microsoft.Data.Sqlite's
-                // scalar path not isolated; the reader path is verified byte-correct.
-                cmd.CommandText = $"SELECT raw_content FROM \"{table}\" WHERE _row = 1;";
+                rawConn.Open();
+                using var cmd = rawConn.CreateCommand();
+                // Read as BYTES, not TEXT: on this DB the TEXT read path through
+                // Microsoft.Data.Sqlite can hand back the value with its first character mangled
+                // ('?xml' vs '<?xml') in ways that varied with reader method, connection mode and
+                // prior queries on the connection (bisected 2026-09-01, see
+                // findings/server-deploy-edit-once-2026-09-01.md). CAST(...AS BLOB) returns the
+                // stored UTF-8 bytes verbatim; every raw table is utf-8 (meta encoding), so the
+                // bytes ARE the file content. BOM handled at byte level: blob bytes from a normal
+                // ingest never carry it (StreamReader with BOM detection consumes it), while blobs
+                // refreshed by writeback-quest.rb start with EF BB BF; the file gets exactly one.
+                cmd.CommandText = $"SELECT CAST(raw_content AS BLOB) FROM \"{table}\" WHERE _row = 1;";
                 using var r = cmd.ExecuteReader();
-                rawContent = r.Read() ? r.GetString(0) : null;
+                rawBytes = r.Read() && !r.IsDBNull(0) ? r.GetFieldValue<byte[]>(0) : null;
             }
-            Encoding rawEnc = encodingName == "utf-16" ? Encoding.Unicode : new UTF8Encoding(true);
-            // The blob may already carry its own leading BOM char (e.g. quest files refreshed by
-            // writeback-quest.rb keep the BOM in raw_content); WriteAllText with a BOM-emitting
-            // encoder would then produce a DOUBLE BOM, which System.Xml (bnsdat-cli repack) rejects
-            // as "Data at the root level is invalid".
-            if (rawContent != null && rawContent.StartsWith("\uFEFF")) rawContent = rawContent.Substring(1);
-            File.WriteAllText(outputFile, rawContent, rawEnc);
+            var hasBom = rawBytes is { Length: >= 3 } && rawBytes[0] == 0xEF && rawBytes[1] == 0xBB && rawBytes[2] == 0xBF;
+            var bom = new byte[] { 0xEF, 0xBB, 0xBF };
+            File.WriteAllBytes(outputFile, hasBom || rawBytes == null ? rawBytes : bom.Concat(rawBytes).ToArray());
             Console.WriteLine($"Exported (raw passthrough, non-tabular) -> {outputFile}");
             return 0;
         }
