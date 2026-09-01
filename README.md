@@ -69,3 +69,25 @@ Deploy destinations are web-configurable: dashboard → *Server push & deploy* �
 Deploy-to-game). Defaults are the three full gamedaemon trees only — projection daemons
 (achievement/duelbot/arenalobby/craft/market/ranking) carry column subsets of the tables and are
 served by the write-back's surgical fan-out, so full-file copies there would clobber their subsets.
+
+## Platform admin tab
+
+The **Platform** tab drives the NcPlatform publisher backend in `D:\StServers` (analysis in the
+BnSFindings repo: findings/stservers-platform-map.md, findings/stservers-capability-catalog.md):
+
+- **Accounts**: search the 200+ platform accounts (SQL Express read), select one to see its game
+  accounts, NCoin deposits and item-delivery history.
+- **Create account** — `POST :6602 /account/create.json` through AppGate with the app credential
+  (verified working; AuthSrv stores the SRP material itself).
+- **Verify password** — WebGate `/session/login.json`; proves credentials end-to-end.
+- **Grant NCoin** — inserts a ledger row into `VirtualCurrencyDb.Deposits` with balance chaining
+  (restart VirtualCurrencySrv for the running service to notice).
+- **Send item** — queues a row into `DeliveryDb.DeliveryReception` (experimental: whether the
+  running DeliverySrv picks up externally inserted rows is unverified).
+- **Reset password** — SRP verifiers are AuthSrv-internal (custom construction), so a reset
+  rebuilds the account via AppGate and relinks every UserId-keyed row across the platform DBs
+  (dry-run plan shown first).
+
+Connection settings (gate URLs, app id/secret, SQL instance) default to this machine's layout and
+can be overridden via the `platform` section of `gui-settings.json`. Treat the Config folder of
+D:\StServers and the settings file as secrets.

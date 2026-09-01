@@ -68,6 +68,7 @@ async function route() {
   } else if (view === "conflicts") { await renderConflictsView(); }
   else if (view === "history") { await renderHistoryView(); }
   else if (view === "tables") { renderTablesView(); }
+  else if (view === "platform") { await renderPlatformView(); }
   else { await renderDashboardView(); }
 }
 window.addEventListener("hashchange", route);
@@ -792,6 +793,174 @@ async function saveDeploySettings() {
     toast("Settings saved", `${body.serverDeployTargets.length} server target(s)`, "ok");
     if (state.view === "dashboard") renderDashboardView();
   } catch (e) { toast("Save failed", e.message, "err"); }
+}
+
+/* ---------------- platform admin (D:\StServers NcPlatform) ---------------- */
+let platformAccount = null; // selected account detail
+
+async function renderPlatformView() {
+  $("#main").innerHTML = `
+    <div class="toolbar"><h2>Platform admin</h2>
+      <span id="pf-status" class="faint">checking…</span></div>
+    <div class="card" style="margin-bottom:16px">
+      <div class="card-head">Accounts
+        <span class="search-wrap"><input type="search" id="pf-search" placeholder="Search login / username…" style="width:260px"
+          onkeydown="if(event.key==='Enter')platformSearch()"></span>
+        <button class="btn btn-sm" onclick="platformSearch()">Search</button>
+      </div>
+      <div id="pf-results"></div>
+    </div>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:16px">
+      <div class="card"><div class="card-head">Create account</div>
+        <div id="pf-create"></div></div>
+      <div class="card"><div class="card-head">Verify password</div>
+        <div id="pf-verify"></div></div>
+      <div class="card"><div class="card-head">Grant NCoin (VirtualCurrencyDb)</div>
+        <div id="pf-grant"></div></div>
+      <div class="card"><div class="card-head">Send item (DeliveryDb) — experimental</div>
+        <div id="pf-item"></div></div>
+    </div>
+    <div class="card" style="margin-top:16px"><div class="card-head">Reset password (rebuild + relink)</div>
+      <div id="pf-reset"></div></div>`;
+  platformRenderForms();
+  const st = await API.get("/api/platform/status").catch(() => null);
+  if (st)
+    $("#pf-status").innerHTML =
+      `SQL ${st.sqlOk ? '<span class="badge badge-ok">ok</span>' : '<span class="badge badge-warn">down</span>'}` +
+      ` · AppGate ${st.appGateUp ? '<span class="badge badge-ok">up</span>' : '<span class="badge badge-warn">down</span>'}` +
+      ` · WebGate ${st.webGateUp ? '<span class="badge badge-ok">up</span>' : '<span class="badge badge-warn">down</span>'}` +
+      ` · <span class="mono">${(st.accountCount ?? 0).toLocaleString()}</span> accounts`;
+}
+
+function platformRenderForms() {
+  const sel = platformAccount;
+  $("#pf-create").innerHTML = formRows([
+    ["Login (email-style)", "pc-login", "player@example.com"],
+    ["Password", "pc-pass", ""],
+    ["Username (optional)", "pc-user", ""],
+  ]) + `<button class="btn btn-sm btn-primary" onclick="platformCreate()">Create via AppGate</button>
+        <div class="faint" style="margin-top:6px">POST :6602 /account/create.json — password stored as SRP by AuthSrv.</div>`;
+  $("#pf-verify").innerHTML = formRows([
+    ["Login", "pv-login", sel ? sel.user.loginName : "player@example.com"],
+    ["Password", "pv-pass", ""],
+  ]) + `<button class="btn btn-sm" onclick="platformVerify()">Verify (WebGate login)</button>
+        <div class="faint" style="margin-top:6px">POST :6601 /session/login.json — proves the credentials work end-to-end.</div>`;
+  $("#pf-grant").innerHTML = (sel ? `<div class="sub" style="margin-bottom:6px">target: <b>${esc(sel.user.loginName)}</b> (balance ${sel.deposits[0]?.balance ?? 0})</div>` : `<div class="empty">select an account above</div>`) +
+    formRows([["Amount", "pg-amount", "1000"], ["Reason", "pg-reason", "gui grant"]]) +
+    `<button class="btn btn-sm ${sel ? "btn-primary" : ""}" onclick="platformGrant()" ${sel ? "" : "disabled"}>Insert deposit</button>
+     <div class="faint" style="margin-top:6px">Writes a NCoin deposit row (currency 51). Restart VirtualCurrencySrv for the running service to see it.</div>`;
+  $("#pf-item").innerHTML = (sel ? `<div class="sub" style="margin-bottom:6px">receiver: <b>${esc(sel.user.loginName)}</b></div>` : `<div class="empty">select an account above</div>`) +
+    formRows([["GoodsId", "pi-goods", "80162"], ["Quantity", "pi-qty", "1"], ["GameServerId", "pi-srv", "7801"], ["Char name (optional)", "pi-char", ""]]) +
+    `<button class="btn btn-sm" onclick="platformSendItem()" ${sel ? "" : "disabled"}>Queue delivery</button>
+     <div class="faint" style="margin-top:6px">GoodsId comes from the GoodsDb shop catalog. Unverified whether DeliverySrv picks up external rows.</div>`;
+  $("#pf-reset").innerHTML = (sel
+    ? `<div class="sub">Rebuilds <b>${esc(sel.user.loginName)}</b> with a new password via AppGate, relinks every UserId-keyed row across the platform DBs, deletes the old row.</div>`
+    : `<div class="empty">select an account above</div>`) +
+    formRows([["New password", "pr-pass", ""]]) +
+    `<button class="btn btn-sm" onclick="platformReset(true)" ${sel ? "" : "disabled"}>Show plan</button>
+     <button class="btn btn-sm btn-primary" onclick="platformReset(false)" ${sel ? "" : "disabled"}>Reset now</button>
+     <div class="faint" style="margin-top:6px">SRP verifiers are AuthSrv-internal (custom construction) — SQL cannot rewrite them directly, so the account is rebuilt and relinked instead.</div>`;
+}
+
+function formRows(rows) {
+  return rows.map(([label, id, ph]) =>
+    `<div style="display:flex;gap:8px;align-items:center;margin:4px 0">
+       <span class="mono" style="width:150px">${label}</span>
+       <input id="${id}" value="${esc(ph)}" style="flex:1" ${ph === "" ? 'type="password"' : ""}>
+     </div>`).join("");
+}
+const pfVal = (id) => document.getElementById(id)?.value.trim();
+
+async function platformSearch() {
+  const q = pfVal("pf-search") || "";
+  const r = await API.get(`/api/platform/accounts?search=${encodeURIComponent(q)}`).catch((e) => null);
+  if (!r || !r.ok) { $("#pf-results").innerHTML = `<div class="empty">${esc(r?.error || "search failed")}</div>`; return; }
+  $("#pf-results").innerHTML = r.accounts.length
+    ? `<table class="grid"><thead><tr><th>Login</th><th>Username</th><th>Status</th><th>Created</th><th>Game accounts</th><th>NCoin</th><th></th></tr></thead><tbody>` +
+      r.accounts.map((a) => `<tr>
+        <td class="mono">${esc(a.loginName)}</td><td>${esc(a.userName)}</td>
+        <td>${a.userStatus === "1" ? '<span class="badge badge-ok">active</span>' : `<span class="badge badge-warn">${esc(a.userStatus)}</span>`}</td>
+        <td class="faint">${esc(a.created)}</td><td style="text-align:right">${a.gameAccounts}</td>
+        <td class="mono" style="text-align:right">${Number(a.ncoin).toLocaleString()}</td>
+        <td><button class="btn btn-sm" onclick="platformSelect('${a.userId}')">select</button></td>
+      </tr>`).join("") + "</tbody></table>"
+    : `<div class="empty">no accounts match</div>`;
+}
+
+async function platformSelect(userId) {
+  const r = await API.get(`/api/platform/account/${userId}`).catch(() => null);
+  if (!r || !r.ok) { toast("Load failed", r?.error || "", "err"); return; }
+  platformAccount = { ...r, userId };
+  const u = r.user;
+  const games = r.gameAccounts.map((g) => `<span class="badge badge-dim">${esc(g.gameAccountId)} · ${esc(g.appGroup)}</span>`).join(" ") || '<span class="faint">none</span>';
+  const deps = r.deposits.length
+    ? `<table class="grid"><tbody>${r.deposits.map((d) => `<tr><td class="mono">#${esc(d.id)}</td><td>amt ${esc(d.amount)}</td><td>bal ${esc(d.balance)}</td><td class="faint">${esc(d.registered)}</td><td>${esc(d.reason)}</td></tr>`).join("")}</tbody></table>`
+    : '<span class="faint">no deposits</span>';
+  const dels = r.deliveries.length
+    ? `<table class="grid"><tbody>${r.deliveries.map((d) => `<tr><td class="mono">#${esc(d.id)}</td><td>goods ${esc(d.goodsId)} ×${esc(d.qty)}</td><td>status ${esc(d.status)}</td><td>${esc(d.charName)}</td><td class="faint">${esc(d.registered)}</td></tr>`).join("")}</tbody></table>`
+    : '<span class="faint">no deliveries</span>';
+  $("#pf-results").insertAdjacentHTML("beforebegin", `
+    <div class="card" style="margin-bottom:12px;border-left:3px solid var(--purple, #8b5cf6)">
+      <div class="card-head">${esc(u.loginName)} ${r.banned ? '<span class="badge badge-warn">BANNED</span>' : ""}
+        <button class="btn btn-sm btn-ghost" onclick="this.closest('.card').remove();platformAccount=null;platformRenderForms()">✕</button></div>
+      <div class="sub">UserId <span class="mono">${esc(userId)}</span> · status ${esc(u.userStatus)} · created ${esc(u.created)}</div>
+      <div class="sub" style="margin:6px 0">Game accounts: ${games}</div>
+      <details><summary class="sub">Deposits (last 10)</summary>${deps}</details>
+      <details><summary class="sub">Item deliveries (last 10)</summary>${dels}</details>
+    </div>`);
+  platformRenderForms();
+}
+
+async function platformCreate() {
+  const r = await API.send("POST", "/api/platform/account", {
+    loginName: pfVal("pc-login"), password: document.getElementById("pc-pass").value, userName: pfVal("pc-user") || null,
+  }).catch((e) => ({ ok: false, error: e.message }));
+  toast(r.ok ? "Account created" : "Create failed", r.ok ? JSON.stringify(r.gate) : (r.error + " " + JSON.stringify(r.gate || "")), r.ok ? "ok" : "err", 8000);
+  if (r.ok) platformSearch();
+}
+
+async function platformVerify() {
+  const r = await API.send("POST", "/api/platform/verify-password", {
+    loginName: pfVal("pv-login"), password: document.getElementById("pv-pass").value,
+  }).catch((e) => ({ ok: false, error: e.message }));
+  toast(r.ok ? "Login OK" : "Login failed", JSON.stringify(r.gate ?? r.error ?? ""), r.ok ? "ok" : "err", 8000);
+}
+
+async function platformGrant() {
+  if (!platformAccount) return;
+  const r = await API.send("POST", "/api/platform/grant-currency", {
+    userId: platformAccount.userId,
+    amount: Number(pfVal("pg-amount")), reason: pfVal("pg-reason"),
+  }).catch((e) => ({ ok: false, error: e.message }));
+  toast(r.ok ? "Deposit inserted" : "Grant failed", r.ok ? `balance ${r.previousBalance} → ${r.newBalance}. ${r.note}` : (r.error || ""), r.ok ? "ok" : "err", 9000);
+}
+
+async function platformSendItem() {
+  if (!platformAccount) return;
+  if (!confirm("Queue an item delivery row into DeliveryDb? (experimental — see notes)")) return;
+  const r = await API.send("POST", "/api/platform/send-item", {
+    userId: platformAccount.userId,
+    goodsId: Number(pfVal("pi-goods")), quantity: Number(pfVal("pi-qty")),
+    gameServerId: Number(pfVal("pi-srv")), charName: pfVal("pi-char") || null,
+  }).catch((e) => ({ ok: false, error: e.message }));
+  toast(r.ok ? `Delivery #${r.deliveryReceptionId} queued` : "Send failed", r.note || r.error || "", r.ok ? "ok" : "err", 10000);
+}
+
+async function platformReset(dryRun) {
+  if (!platformAccount) return;
+  const uid = platformAccount.userId;
+  if (!dryRun && !confirm("Rebuild this account with the new password and relink every UserId-keyed row?")) return;
+  const r = await API.send("POST", "/api/platform/reset-password", {
+    userId: uid, newPassword: document.getElementById("pr-pass").value, dryRun: dryRun === true,
+  }).catch((e) => ({ ok: false, error: e.message }));
+  if (r.dryRun) {
+    const rows = (r.wouldRelink || []).map((t) => `${t.db}.${t.table}: ${t.rows}`).join("\n");
+    toast("Reset plan", `${r.loginName}\n${rows || "(no linked rows)"}`, "warn", 12000);
+    return;
+  }
+  const lines = (r.relinked || []).map((t) => `${t.db}.${t.table}: ${t.rows}${t.error ? " ERROR " + t.error : ""}`).join("\n");
+  toast(r.ok ? "Password reset" : "Reset failed", `new user ${r.newUserId || "?"}\n${lines}`, r.ok ? "ok" : "err", 12000);
+  if (r.ok) { platformAccount = null; platformSearch(); platformRenderForms(); }
 }
 
 /* ---------------- raw tables (compact generic browser) ---------------- */

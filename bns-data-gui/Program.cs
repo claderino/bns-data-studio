@@ -2108,6 +2108,350 @@ app.MapPost("/api/tables/{table}/export", async (string table) =>
 // headless CLI export -- see AppConfig.IconAtlasPackage's comment and findings/icon-asset-extraction.md for
 // how this mapping was found. Best effort: not every icon-typed field's value has been confirmed to live in
 // this one atlas package, so a miss returns 404 rather than an error -- the frontend just skips the preview.
+// ---- Platform admin (D:\StServers NcPlatform, findings/stservers-capability-catalog.md) --------
+// Verified live 2026-09-01: AppGate auth header "NCsoft base64(:appId:secret);client=<ip>",
+// password_hash = base64(SHA-256(loginName + ":" + password)), create = POST :6602
+// /account/create.json, login = POST :6601 /session/login.json. Reads and the SQL-side writes
+// go through the local SQLEXPRESS via the sqlcmd CLI (no client library dependency; same
+// shell-out pattern the rest of this app uses for the loader/builder/ruby).
+
+PlatformConfig Pf() => Settings.Platform ?? new PlatformConfig();
+
+(string status, string body) PlatformCall(string method, string baseUrl, string path, string jsonBody)
+{
+    try
+    {
+        var authRaw = $":{Pf().AppId}:{Pf().AppSecret}";
+        var auth = Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(authRaw));
+        var req = new HttpRequestMessage(new HttpMethod(method), baseUrl + path);
+        req.Headers.TryAddWithoutValidation("Authorization", $"NCsoft {auth};client={Pf().ClientIp}");
+        if (jsonBody != null)
+        {
+            req.Content = new StringContent(jsonBody, System.Text.Encoding.UTF8, "application/json");
+            req.Content.Headers.ContentType.CharSet = "utf-8";
+        }
+        using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(60) };
+        using var resp = client.SendAsync(req).GetAwaiter().GetResult();
+        return (((int)resp.StatusCode).ToString(), resp.Content.ReadAsStringAsync().GetAwaiter().GetResult());
+    }
+    catch (Exception ex) { return ("error", ex.Message); }
+}
+
+string PlatformPasswordHash(string loginName, string password) =>
+    Convert.ToBase64String(System.Security.Cryptography.SHA256.HashData(
+        System.Text.Encoding.UTF8.GetBytes($"{loginName}:{password}")));
+
+// sqlcmd returns pipe-separated rows; -h -1 drops the header. NULLs arrive as "NULL".
+List<string[]> SqlQuery(string database, string sql)
+{
+    var (ok, output) = RunProcessSync("sqlcmd", new[]
+    {
+        "-S", Pf().SqlInstance, "-d", database, "-Q", sql, "-h", "-1", "-W", "-s", "|",
+    });
+    if (!ok) throw new InvalidOperationException("sqlcmd failed: " + output[..Math.Min(300, output.Length)]);
+    var rows = new List<string[]>();
+    foreach (var line in output.Split('\n', StringSplitOptions.RemoveEmptyEntries))
+    {
+        var l = line.TrimEnd('\r');
+        if (l.Length == 0 || string.IsNullOrWhiteSpace(l.Replace("|", "").Replace("-", ""))) continue;
+        rows.Add(l.Split('|'));
+    }
+    return rows;
+}
+
+(int affected, string output) SqlExec(string database, string sql)
+{
+    // sqlcmd only prints "(N rows affected)" when NOCOUNT is off -- strip ours so the count is
+    // visible, and sum across statements (a multi-statement script prints one line per statement).
+    sql = System.Text.RegularExpressions.Regex.Replace(sql, @"SET\s+NOCOUNT\s+ON\s*;", "", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+    var (ok, output) = RunProcessSync("sqlcmd", new[] { "-S", Pf().SqlInstance, "-d", database, "-Q", sql });
+    if (!ok) throw new InvalidOperationException("sqlcmd failed: " + output[..Math.Min(300, output.Length)]);
+    if (System.Text.RegularExpressions.Regex.IsMatch(output, @"Msg \d+, Level 1[6]"))
+        throw new InvalidOperationException("sql error: " + output[..Math.Min(400, output.Length)]);
+    var total = 0;
+    foreach (System.Text.RegularExpressions.Match m in System.Text.RegularExpressions.Regex.Matches(output, @"\((\d+) rows? affected\)", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+        total += int.Parse(m.Groups[1].Value);
+    return (total, output);
+}
+
+// RunProcess's synchronous twin (sqlcmd is fast; no need to leak async into every caller).
+(bool ok, string output) RunProcessSync(string exe, IEnumerable<string> args)
+{
+    var psi = new ProcessStartInfo
+    {
+        FileName = exe,
+        RedirectStandardOutput = true,
+        RedirectStandardError = true,
+        UseShellExecute = false,
+        CreateNoWindow = true,
+    };
+    foreach (var a in args) psi.ArgumentList.Add(a);
+    using var p = Process.Start(psi)!;
+    var stdout = p.StandardOutput.ReadToEnd();
+    p.StandardError.ReadToEnd();
+    p.WaitForExit(30000);
+    return (p.ExitCode == 0, stdout);
+}
+
+bool ValidLoginName(string s) => System.Text.RegularExpressions.Regex.IsMatch(s ?? "", @"^[A-Za-z0-9][A-Za-z0-9@._\-]{2,63}$");
+
+app.MapGet("/api/platform/status", () =>
+{
+    var sqlOk = false;
+    var accountCount = -1;
+    try
+    {
+        accountCount = int.Parse(SqlQuery("PlatformAcctDb", "SET NOCOUNT ON; SELECT COUNT(*) FROM Users")[0][0]);
+        sqlOk = true;
+    }
+    catch { }
+    var gate6602 = TcpProbe(new Uri(Pf().AppGateUrl).Host, new Uri(Pf().AppGateUrl).Port);
+    var gate6601 = TcpProbe(new Uri(Pf().WebGateUrl).Host, new Uri(Pf().WebGateUrl).Port);
+    return Results.Json(new { ok = true, sqlOk, accountCount, appGateUp = gate6602, webGateUp = gate6601 });
+});
+
+bool TcpProbe(string host, int port)
+{
+    try
+    {
+        using var tcp = new System.Net.Sockets.TcpClient();
+        var connect = tcp.BeginConnect(host, port, null, null);
+        if (!connect.AsyncWaitHandle.WaitOne(1500)) return false;
+        tcp.EndConnect(connect);
+        return true;
+    }
+    catch { return false; }
+}
+
+app.MapGet("/api/platform/accounts", (string? search) =>
+{
+    var q = (search ?? "").Trim();
+    if (!System.Text.RegularExpressions.Regex.IsMatch(q, @"^[A-Za-z0-9@._\- %]{0,40}$"))
+        return Results.Json(new { ok = false, error = "invalid search" });
+    var like = "%" + q.Replace("[", "[[]").Replace("%", "[%]").Replace("_", "[_]") + "%";
+    var rows = SqlQuery("PlatformAcctDb", $"""
+SET NOCOUNT ON;
+SELECT u.UserId, u.LoginName, u.UserName, u.UserStatus, CONVERT(varchar(19), u.Created, 120),
+       (SELECT COUNT(*) FROM PlatformGameDb.dbo.GameAccounts g WHERE g.UserId = u.UserId),
+       ISNULL((SELECT SUM(d.Amount) FROM VirtualCurrencyDb.dbo.Deposits d WHERE d.UserId = u.UserId AND d.CurrencyId = 51), 0)
+FROM Users u
+WHERE u.LoginName LIKE '{like}' OR u.UserName LIKE '{like}'
+ORDER BY u.Created DESC;
+""");
+    var accounts = rows.Select(r => new
+    {
+        userId = r[0].Trim(), loginName = r[1].Trim(), userName = r[2].Trim(),
+        userStatus = r[3].Trim(), created = r[4].Trim(), gameAccounts = int.Parse(r[5]),
+        ncoin = long.Parse(r[6]),
+    }).ToList();
+    return Results.Json(new { ok = true, accounts });
+});
+
+app.MapGet("/api/platform/account/{userId}", (string userId) =>
+{
+    if (!Guid.TryParse(userId, out var uid)) return Results.Json(new { ok = false, error = "bad id" });
+    var u = SqlQuery("PlatformAcctDb", $"""
+SET NOCOUNT ON;
+SELECT LoginName, UserName, UserStatus, UserDatacenter, CONVERT(varchar(19), Created, 120),
+       LoginNameNorm, IsLoginNameValidated, PasswordUntil
+FROM Users WHERE UserId = '{uid}';
+""");
+    if (u.Count == 0) return Results.Json(new { ok = false, error = "not found" });
+    var games = SqlQuery("PlatformGameDb", $"""
+SET NOCOUNT ON;
+SELECT GameAccountId, AppGroupCode, CONVERT(varchar(19), Created, 120) FROM GameAccounts
+WHERE UserId = '{uid}' ORDER BY Created;
+""");
+    var deposits = SqlQuery("VirtualCurrencyDb", $"""
+SET NOCOUNT ON;
+SELECT TOP 10 DepositId, CurrencyId, Amount, Balance, CONVERT(varchar(19), Registered, 120), ISNULL(DepositReason, '')
+FROM Deposits WHERE UserId = '{uid}' ORDER BY DepositId DESC;
+""");
+    var deliveries = SqlQuery("DeliveryDb", $"""
+SET NOCOUNT ON;
+SELECT TOP 10 DeliveryReceptionId, GoodsId, DeliveryRequestQuantity, DeliveryRequestStatus,
+       ISNULL(ReceiverCharName, ''), CONVERT(varchar(19), Registered, 120)
+FROM DeliveryReception WHERE ReceiverUserId = '{uid}' ORDER BY DeliveryReceptionId DESC;
+""");
+    var bans = SqlQuery("BanDb", $"""
+SET NOCOUNT ON;
+SELECT COUNT(*) FROM BannedUsers WHERE UserId = '{uid}';
+""");
+    return Results.Json(new
+    {
+        ok = true,
+        user = new
+        {
+            loginName = u[0][0].Trim(), userName = u[0][1].Trim(), userStatus = u[0][2].Trim(),
+            datacenter = u[0][3].Trim(), created = u[0][4].Trim(), loginNameNorm = u[0][5].Trim(),
+            loginNameValidated = u[0][6].Trim(), passwordUntil = u[0][7].Trim(),
+        },
+        gameAccounts = games.Select(g => new { gameAccountId = g[0].Trim(), appGroup = g[1].Trim(), created = g[2].Trim() }),
+        deposits = deposits.Select(d => new { id = d[0].Trim(), currency = d[1].Trim(), amount = d[2].Trim(), balance = d[3].Trim(), registered = d[4].Trim(), reason = d[5].Trim() }),
+        deliveries = deliveries.Select(d => new { id = d[0].Trim(), goodsId = d[1].Trim(), qty = d[2].Trim(), status = d[3].Trim(), charName = d[4].Trim(), registered = d[5].Trim() }),
+        banned = bans[0][0].Trim() != "0",
+    });
+});
+
+app.MapPost("/api/platform/account", (PlatformCreateRequest body) =>
+{
+    var login = (body.LoginName ?? "").Trim();
+    if (!ValidLoginName(login) || !login.Contains('@'))
+        return Results.Json(new { ok = false, error = "login name must be an email-style string, e.g. player@example.com" });
+    if (string.IsNullOrEmpty(body.Password) || body.Password.Length < 4)
+        return Results.Json(new { ok = false, error = "password too short (min 4)" });
+    var payload = System.Text.Json.JsonSerializer.Serialize(new Dictionary<string, string>
+    {
+        ["user_name"] = string.IsNullOrWhiteSpace(body.UserName) ? login.Split('@')[0] : body.UserName!.Trim(),
+        ["login_name"] = login,
+        ["password_hash"] = PlatformPasswordHash(login, body.Password),
+    });
+    var (status, respBody) = PlatformCall("POST", Pf().AppGateUrl, "/account/create.json", payload);
+    return Results.Json(new { ok = status == "200", status, gate = TryJson(respBody) });
+});
+
+app.MapPost("/api/platform/verify-password", (PlatformVerifyRequest body) =>
+{
+    var login = (body.LoginName ?? "").Trim();
+    if (!ValidLoginName(login)) return Results.Json(new { ok = false, error = "invalid login name" });
+    var payload = System.Text.Json.JsonSerializer.Serialize(new Dictionary<string, string>
+    {
+        ["login_name"] = login,
+        ["password_hash"] = PlatformPasswordHash(login, body.Password ?? ""),
+    });
+    var (status, respBody) = PlatformCall("POST", Pf().WebGateUrl, "/session/login.json", payload);
+    return Results.Json(new { ok = status == "200", status, gate = TryJson(respBody) });
+});
+
+object? TryJson(string s)
+{
+    try { return System.Text.Json.JsonSerializer.Deserialize<System.Text.Json.JsonElement>(s); }
+    catch { return s.Length > 400 ? s[..400] : s; }
+}
+
+app.MapPost("/api/platform/grant-currency", (GrantCurrencyRequest body) =>
+{
+    if (!Guid.TryParse(body.UserId, out var uid)) return Results.Json(new { ok = false, error = "bad user id" });
+    if (body.Amount is < 1 or > 1_000_000_000) return Results.Json(new { ok = false, error = "amount out of range" });
+    var reason = (body.Reason ?? "gui grant").Replace("'", "''")[..Math.Min(60, (body.Reason ?? "gui grant").Length)];
+    var last = SqlQuery("VirtualCurrencyDb", $"""
+SET NOCOUNT ON;
+SELECT ISNULL((SELECT TOP 1 Balance FROM Deposits WHERE UserId='{uid}' AND CurrencyId=51 ORDER BY DepositId DESC), 0);
+""");
+    var balance = long.Parse(last[0][0]);
+    var newBalance = balance + body.Amount;
+    // DepositRequestKey is a varchar(50) uniqueness tag (existing data mixes numbers and free text
+    // like 'zhaod_test_111'), so mint one instead of deriving from MAX().
+    var requestKey = $"gui-{DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()}";
+    var (affected, output) = SqlExec("VirtualCurrencyDb", $"""
+SET NOCOUNT ON;
+INSERT INTO Deposits (UserId, CurrencyId, DepositReasonCode, Amount, Balance, IsRefundable,
+    EffectiveFrom, EffectiveTo, DepositRequestFromCode, DepositRequestKey, DepositReason, Registered,
+    IsPayBackAvailable, IsGifted)
+VALUES ('{uid}', 51, 2, {body.Amount}, {newBalance}, 0,
+    SYSDATETIMEOFFSET(), '9999-12-31 00:00:00 +09:00', 2, '{requestKey}', N'{reason}', SYSDATETIMEOFFSET(),
+    0, 0);
+""");
+    return Results.Json(new
+    {
+        ok = affected == 1, previousBalance = balance, newBalance,
+        note = "Inserted into VirtualCurrencyDb.Deposits. The running VirtualCurrencySrv caches its ledger grid -- restart it (or the platform) before expecting the client to see the new balance.",
+    });
+});
+
+app.MapPost("/api/platform/send-item", (SendItemRequest body) =>
+{
+    if (!Guid.TryParse(body.UserId, out var uid)) return Results.Json(new { ok = false, error = "bad user id" });
+    if (body.GoodsId < 1 || body.Quantity is < 1 or > 999) return Results.Json(new { ok = false, error = "goods id / quantity out of range" });
+    var charName = (body.CharName ?? "").Replace("'", "''");
+    var serverId = body.GameServerId ?? 7801;
+    var requestKey = $"gui-{DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()}";
+    // DeliveryReceptionId is IDENTITY -- let SQL assign it and read it back via OUTPUT.
+    var (affected, output) = SqlExec("DeliveryDb", $"""
+INSERT INTO DeliveryReception (GoodsId, DeliveryRequestStatus, DeliveryRequestFromCode,
+    DeliveryRequestKey, DeliveryRequestQuantity, IsGifted, GiftMessage, ReceiverUserId, ReceiverAccountNo,
+    ReceiverAccountServiceCode, ReceiverGameServerId, ReceiverCharId, ReceiverCharName, SenderDescription,
+    ReceiverDescription, Registered, DeliveryData)
+OUTPUT INSERTED.DeliveryReceptionId AS id
+VALUES ({body.GoodsId}, 1, 1, '{requestKey}', {body.Quantity}, 0, NULL, '{uid}', NULL,
+    NULL, {serverId}, NULL, N'{charName}', N'gui send', NULL, SYSDATETIMEOFFSET(), NULL);
+""");
+    var idMatch = System.Text.RegularExpressions.Regex.Match(output, @"^\s*(\d+)\s*$", System.Text.RegularExpressions.RegexOptions.Multiline);
+    var receptionId = idMatch.Success ? long.Parse(idMatch.Groups[1].Value) : -1;
+    return Results.Json(new
+    {
+        ok = affected == 1 && receptionId > 0, deliveryReceptionId = receptionId,
+        note = "EXPERIMENTAL: inserted a status-1 (requested) row into DeliveryDb.DeliveryReception. Existing rows were all status 3 (delivered) -- whether DeliverySrv picks up externally-inserted requests is unverified; if it does not, the row sits pending until a service restart.",
+    });
+});
+
+// Passwords live as SRP Salt+Verifier (AuthSrv's custom Srp.cpp construction -- not stock OpenSSL,
+// 180 construction variants tried 2026-09-01). Reset therefore REBUILDS the account: create a new
+// platform user with the same login name via AppGate (fresh SRP material), relink every UserId-keyed
+// row across the platform databases from the old id to the new one, then delete the old user row.
+app.MapPost("/api/platform/reset-password", (ResetPasswordRequest body) =>
+{
+    if (!Guid.TryParse(body.UserId, out var oldUid)) return Results.Json(new { ok = false, error = "bad user id" });
+    if (string.IsNullOrEmpty(body.NewPassword) || body.NewPassword.Length < 4)
+        return Results.Json(new { ok = false, error = "password too short (min 4)" });
+    var u = SqlQuery("PlatformAcctDb", $"SET NOCOUNT ON; SELECT LoginName, UserName FROM Users WHERE UserId='{oldUid}';");
+    if (u.Count == 0) return Results.Json(new { ok = false, error = "user not found" });
+    var login = u[0][0].Trim();
+    var userName = u[0][1].Trim();
+
+    // enumerate every table with a UserId column across the platform databases
+    var dbs = SqlQuery("master", "SET NOCOUNT ON; SELECT name FROM sys.databases WHERE name NOT IN ('master','model','msdb','tempdb');")
+        .Select(r => r[0].Trim()).ToList();
+    var targets = new List<(string db, string table, int rows)>();
+    foreach (var db in dbs)
+    {
+        List<string[]> tabs;
+        try { tabs = SqlQuery(db, "SET NOCOUNT ON; SELECT TABLE_SCHEMA+'.'+TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_TYPE='BASE TABLE';"); }
+        catch { continue; }
+        foreach (var t in tabs)
+        {
+            var table = t[0].Trim();
+            var hasCol = false;
+            try { hasCol = SqlQuery(db, $"SET NOCOUNT ON; SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME='{table.Split('.')[1]}' AND COLUMN_NAME='UserId';")[0][0].Trim() != "0"; }
+            catch { }
+            if (!hasCol) continue;
+            var count = 0;
+            try { count = int.Parse(SqlQuery(db, $"SET NOCOUNT ON; SELECT COUNT(*) FROM {table} WHERE UserId='{oldUid}';")[0][0]); }
+            catch { continue; }
+            if (count > 0) targets.Add((db, table, count));
+        }
+    }
+
+    if (body.DryRun == true)
+        return Results.Json(new { ok = true, dryRun = true, loginName = login, wouldRelink = targets.Select(t => new { db = t.db, table = t.table, rows = t.rows }) });
+
+    var payload = System.Text.Json.JsonSerializer.Serialize(new Dictionary<string, string>
+    {
+        ["user_name"] = userName,
+        ["login_name"] = login,
+        ["password_hash"] = PlatformPasswordHash(login, body.NewPassword),
+    });
+    var (status, respBody) = PlatformCall("POST", Pf().AppGateUrl, "/account/create.json", payload);
+    if (status != "200") return Results.Json(new { ok = false, error = "recreate via AppGate failed", status, gate = TryJson(respBody) });
+    string newUid;
+    try { newUid = System.Text.Json.JsonSerializer.Deserialize<System.Text.Json.JsonElement>(respBody).GetProperty("user_id").GetString()!; }
+    catch { return Results.Json(new { ok = false, error = "could not parse new user_id", gate = TryJson(respBody) }); }
+
+    var relinked = new List<object>();
+    foreach (var (db, table, rows) in targets)
+    {
+        if (db == "PlatformAcctDb" && table.EndsWith(".Users")) continue;
+        try
+        {
+            var (aff, _) = SqlExec(db, $"SET NOCOUNT ON; UPDATE {table} SET UserId='{newUid}' WHERE UserId='{oldUid}';");
+            relinked.Add(new { db, table = table.Split('.')[1], rows });
+        }
+        catch (Exception ex) { relinked.Add(new { db, table = table.Split('.')[1], rows, error = ex.Message }); }
+    }
+    var (del, delOut) = SqlExec("PlatformAcctDb", $"SET NOCOUNT ON; DELETE FROM Users WHERE UserId='{oldUid}';");
+    return Results.Json(new { ok = del == 1, newUserId = newUid, relinked, deletedOldUser = del == 1 });
+});
+
 app.MapGet("/api/icon", async (string? name) =>
 {
     if (string.IsNullOrWhiteSpace(name)) return Results.NotFound();
@@ -2134,6 +2478,11 @@ app.MapGet("/api/icon", async (string? name) =>
 
 app.Run();
 
+record PlatformCreateRequest(string LoginName, string Password, string? UserName);
+record PlatformVerifyRequest(string LoginName, string Password);
+record GrantCurrencyRequest(string UserId, long Amount, string? Reason);
+record SendItemRequest(string UserId, long GoodsId, int Quantity, int? GameServerId, string? CharName);
+record ResetPasswordRequest(string UserId, string NewPassword, bool? DryRun);
 record FamilyConfig(string ServerTable, string ClientTable, string? ConfigTable);
 record DuplicateItemRequest(long TemplateId, long TemplateLevel, long? NewId, long? NewLevel, string? Name, string? Description);
 record CloneRowRequest(long TemplateRow, string Alias);
@@ -2151,6 +2500,18 @@ class GuiSettingsData
     public List<DeployTarget> ServerDeployTargets { get; set; } = new();
     public string? GameXmlDatPath { get; set; }
     public string? GameLocalDatPath { get; set; }
+    public PlatformConfig? Platform { get; set; }
+}
+// NcPlatform integration (D:\StServers, findings/stservers-capability-catalog.md). All values
+// overridable from gui-settings.json; the defaults below are this machine's working layout.
+class PlatformConfig
+{
+    public string AppGateUrl { get; set; } = "http://127.0.0.1:6602";
+    public string WebGateUrl { get; set; } = "http://127.0.0.1:6601";
+    public string AppId { get; set; } = "206A130F-BF96-667A-4E4B-FE1A62583117";
+    public string AppSecret { get; set; } = "kguKYYPqXfL5MVdjzgb/iw==";
+    public string ClientIp { get; set; } = "192.168.88.240";
+    public string SqlInstance { get; set; } = @"WIN-TCL813L8OKK\SQLEXPRESS";
 }
 class DeployTarget
 {
