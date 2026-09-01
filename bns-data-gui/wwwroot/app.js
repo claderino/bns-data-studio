@@ -819,6 +819,10 @@ async function renderPlatformView() {
         <div id="pf-grant"></div></div>
       <div class="card"><div class="card-head">Send item (DeliveryDb) — experimental</div>
         <div id="pf-item"></div></div>
+      <div class="card"><div class="card-head">Goods editor (GoodsDb)</div>
+        <div id="pf-sku"></div></div>
+      <div class="card"><div class="card-head">In-game mail (PostOfficeDB)</div>
+        <div id="pf-mail"></div></div>
     </div>
     <div class="card" style="margin-top:16px"><div class="card-head">Reset password (rebuild + relink)</div>
       <div id="pf-reset"></div></div>`;
@@ -870,6 +874,64 @@ function platformRenderForms() {
     `<button class="btn btn-sm" onclick="platformReset(true)" ${sel ? "" : "disabled"}>Show plan</button>
      <button class="btn btn-sm btn-primary" onclick="platformReset(false)" ${sel ? "" : "disabled"}>Reset now</button>
      <div class="faint" style="margin-top:6px">SRP verifiers are AuthSrv-internal (custom construction) — SQL cannot rewrite them directly, so the account is rebuilt and relinked instead.</div>`;
+  $("#pf-sku").innerHTML = `
+    <div class="sub" style="margin:2px 0 4px">Create a SKU for any itemdata item — mints the GameItemKey</div>
+    <div style="position:relative;margin-bottom:6px">
+      <input id="sku-isearch" placeholder="Type to search itemdata — name, alias or id…" style="width:100%" autocomplete="off"
+        oninput="pfItemDebounce('sku')" onkeydown="pfItemKey(event,'sku')">
+      <div id="sku-idrop" class="pf-dropdown" style="display:none"></div>
+    </div>
+    <div id="sku-picked" class="faint" style="margin:4px 0;font-size:12px">no item selected</div>
+    <div style="display:flex;gap:8px;align-items:center;margin:4px 0">
+      <span class="mono" style="width:150px">SKU name</span>
+      <input id="sku-name" style="flex:1" placeholder="(defaults to the item name)">
+    </div>
+    <div style="display:flex;gap:8px;align-items:center;margin:4px 0">
+      <span class="mono" style="width:150px">Quantity per SKU</span>
+      <input id="sku-qty" value="1" style="flex:1">
+    </div>
+    <div style="display:flex;gap:8px;align-items:center;margin:4px 0">
+      <span class="mono" style="width:150px">GoodsId (optional)</span>
+      <input id="sku-gid" value="" style="flex:1" placeholder="auto = max + 1">
+    </div>
+    <button class="btn btn-sm" onclick="platformSku(true)">Preview</button>
+    <button class="btn btn-sm btn-primary" onclick="platformSku(false)">Create SKU</button>
+    <div class="faint" style="margin-top:6px">Writes Items + GameItems (key = base64 big-endian itemdata id) + Goods + GoodsItems, copying live SKU 80162's field pattern. The new GoodsId then works in Send item.</div>`;
+  $("#pf-mail").innerHTML = `
+    <div class="sub" style="margin:2px 0 4px">Recipient character (LobbyDB.Character)</div>
+    <div style="display:flex;gap:8px;margin-bottom:6px">
+      <input id="ml-csearch" placeholder="Character name…" style="flex:1" onkeydown="if(event.key==='Enter')platformCharSearch()">
+      <button class="btn btn-sm" onclick="platformCharSearch()">Find</button>
+    </div>
+    <div id="ml-cresults" style="max-height:110px;overflow:auto;margin-bottom:6px"></div>
+    <div id="ml-cpicked" class="faint" style="margin:4px 0;font-size:12px">no recipient selected</div>
+    <div class="sub" style="margin:2px 0 4px">Attachment (grocery items +/or gold)</div>
+    <div style="position:relative;margin-bottom:6px">
+      <input id="ml-isearch" placeholder="Type to search an item — name, alias or id…" style="width:100%" autocomplete="off"
+        oninput="pfItemDebounce('ml')" onkeydown="pfItemKey(event,'ml')">
+      <div id="ml-idrop" class="pf-dropdown" style="display:none"></div>
+    </div>
+    <div id="ml-ipicked" class="faint" style="margin:4px 0;font-size:12px">no item — money-only mail is fine</div>
+    <div style="display:flex;gap:8px;align-items:center;margin:4px 0">
+      <span class="mono" style="width:150px">Item amount</span>
+      <input id="ml-amount" value="1" style="flex:1">
+    </div>
+    <div style="display:flex;gap:8px;align-items:center;margin:4px 0">
+      <span class="mono" style="width:150px">Gold (optional)</span>
+      <input id="ml-money" value="" style="flex:1" placeholder="0">
+    </div>
+    <div style="display:flex;gap:8px;align-items:center;margin:4px 0">
+      <span class="mono" style="width:150px">Title (optional)</span>
+      <input id="ml-title" value="" style="flex:1" placeholder="auto: ID=…;AMOUNT=…;LV=1">
+    </div>
+    <div style="display:flex;gap:8px;align-items:center;margin:4px 0">
+      <span class="mono" style="width:150px">Message</span>
+      <input id="ml-msg" value="" style="flex:1" placeholder="(optional)">
+    </div>
+    <button class="btn btn-sm" onclick="platformMail(true)">Preview</button>
+    <button class="btn btn-sm btn-primary" onclick="platformMail(false)">Send mail</button>
+    <div class="faint" style="margin-top:6px">Writes PostOfficeDB.Post + AttachedItem exactly like the platform's own system mail; the platform mirrors it into the game mailbox (BlGame01.SystemPost).</div>`;
+  if (sel?.gameAccounts?.length) platformCharSearch(sel.gameAccounts[0].gameAccountId);
 }
 
 function formRows(rows) {
@@ -1055,7 +1117,159 @@ function platformPickGoods(id) {
 document.addEventListener("click", (e) => {
   const wrap = document.getElementById("pf-goods-wrap");
   if (wrap && !wrap.contains(e.target)) pfGoodsClose();
+  ["sku", "ml"].forEach((s) => {
+    const inp = document.getElementById(`${s}-isearch`);
+    const drop = document.getElementById(`${s}-idrop`);
+    if (drop && drop.style.display !== "none" && inp && !inp.contains(e.target) && !drop.contains(e.target)) pfItemClose();
+  });
 });
+
+/* ---- itemdata item dropdown (shared by Goods editor + mail) ---- */
+let pfItems = [];
+let pfItemsIdx = -1;
+let pfItemsTimer = null;
+let pfItemsReq = 0;
+let pfItemsScope = "sku";
+
+function pfItemDebounce(scope) {
+  clearTimeout(pfItemsTimer);
+  pfItemsScope = scope;
+  const q = pfVal(`${scope}-isearch`) || "";
+  if (!q.trim()) { pfItemClose(); return; }
+  pfItemsTimer = setTimeout(platformItemSearch, 250);
+}
+
+async function platformItemSearch() {
+  const scope = pfItemsScope;
+  const q = pfVal(`${scope}-isearch`) || "";
+  const box = $(`#${scope}-idrop`);
+  if (!box) return;
+  box.style.display = "block";
+  box.innerHTML = `<div class="empty" style="padding:8px">searching…</div>`;
+  const reqId = ++pfItemsReq;
+  const r = await API.get(`/api/platform/items?search=${encodeURIComponent(q)}`).catch((e) => null);
+  if (reqId !== pfItemsReq) return;
+  if (!r || !r.ok) { box.innerHTML = `<div class="empty" style="padding:8px">${esc(r?.error || "search failed")}</div>`; return; }
+  pfItems = r.items;
+  pfItemsIdx = -1;
+  box.innerHTML = r.items.length
+    ? r.items.map((it, i) => `<div class="goods-row" data-i="${i}" onclick="pfItemPick(${i})" title="${esc(it.name || "")} (${esc(it.family)})">
+        ${it.icon ? `<img class="entity-icon" style="width:28px;height:28px;flex:none" loading="lazy" src="/api/icon?name=${encodeURIComponent(it.icon)}" onerror="this.style.visibility='hidden'">` : ""}
+        <div style="flex:1;min-width:0">
+          <div style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis"><b>${esc(it.name || it.alias)}</b> <span class="faint mono">${it.id}</span></div>
+          <div class="faint" style="font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(it.alias || "")} · ${esc(it.family)}</div>
+        </div>
+      </div>`).join("")
+    : `<div class="empty" style="padding:8px">no items match</div>`;
+}
+
+function pfItemKey(e, scope) {
+  pfItemsScope = scope;
+  const box = $(`#${scope}-idrop`);
+  const open = box && box.style.display !== "none";
+  if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+    e.preventDefault();
+    if (!open) { platformItemSearch(); return; }
+    if (!pfItems.length) return;
+    pfItemsIdx = (pfItemsIdx + (e.key === "ArrowDown" ? 1 : -1) + pfItems.length) % pfItems.length;
+    document.querySelectorAll(`#${scope}-idrop .goods-row`).forEach((el) =>
+      el.classList.toggle("pf-active", Number(el.dataset.i) === pfItemsIdx));
+    const active = document.querySelector(`#${scope}-idrop .goods-row[data-i="${pfItemsIdx}"]`);
+    if (active) active.scrollIntoView({ block: "nearest" });
+  } else if (e.key === "Enter") {
+    if (open && pfItemsIdx >= 0 && pfItems[pfItemsIdx]) { e.preventDefault(); pfItemPick(pfItemsIdx); }
+  } else if (e.key === "Escape") {
+    pfItemClose();
+  }
+}
+
+function pfItemClose() {
+  ["sku", "ml"].forEach((s) => {
+    const box = $(`#${s}-idrop`);
+    if (box) box.style.display = "none";
+  });
+  pfItemsIdx = -1;
+}
+
+function pfItemPick(i) {
+  const it = pfItems[i];
+  if (!it) return;
+  const chip = (sel) =>
+    (it.icon ? `<img class="entity-icon" style="width:18px;height:18px;vertical-align:-4px" loading="lazy" src="/api/icon?name=${encodeURIComponent(it.icon)}" onerror="this.style.display='none'"> ` : "") + sel;
+  if (pfItemsScope === "sku") {
+    $("#sku-picked").innerHTML = chip(`<b>${esc(it.name || it.alias)}</b> <span class="mono">${it.id}</span> · ${esc(it.alias || "")} · ${esc(it.family)}`);
+    const nameInp = document.getElementById("sku-name");
+    if (nameInp && !nameInp.value.trim()) nameInp.value = it.name || it.alias || String(it.id);
+    window._pfSkuItem = it;
+  } else {
+    $("#ml-ipicked").innerHTML = chip(`<b>${esc(it.name || it.alias)}</b> <span class="mono">${it.id}</span> · ${esc(it.family)}`);
+    window._pfMailItem = it;
+  }
+  pfItemClose();
+}
+
+/* ---- mail recipient picker ---- */
+async function platformCharSearch(accountId) {
+  const q = accountId ? "" : (pfVal("ml-csearch") || "");
+  if (!accountId && !q.trim()) return;
+  $("#ml-cresults").innerHTML = `<div class="empty">searching…</div>`;
+  const url = accountId
+    ? `/api/platform/characters?accountId=${encodeURIComponent(accountId)}`
+    : `/api/platform/characters?search=${encodeURIComponent(q)}`;
+  const r = await API.get(url).catch(() => null);
+  if (!r || !r.ok) { $("#ml-cresults").innerHTML = `<div class="empty">${esc(r?.error || "search failed")}</div>`; return; }
+  window._pfChars = r.characters;
+  $("#ml-cresults").innerHTML = r.characters.length
+    ? r.characters.map((c, i) => `<div class="goods-row" style="display:flex;gap:8px;padding:3px 2px;border-bottom:1px solid rgba(128,128,128,.2)" onclick="platformCharPick(${i})">
+        <div style="flex:1"><b>${esc(c.name)}</b> <span class="faint">world ${esc(c.worldId)} · lv ${esc(c.level)} · pcid ${esc(c.pcid)}</span></div>
+        <span class="faint" style="font-size:11px;align-self:center">${esc(c.lastPlay || "")}</span>
+      </div>`).join("")
+    : `<div class="empty">no characters${accountId ? " on this account" : ""}</div>`;
+}
+
+function platformCharPick(i) {
+  const c = (window._pfChars || [])[i];
+  if (!c) return;
+  window._pfMailChar = c;
+  $("#ml-cpicked").innerHTML = `<b>${esc(c.name)}</b> · pcid ${esc(c.pcid)} · world ${esc(c.worldId)} · lv ${esc(c.level)}`;
+}
+
+/* ---- actions ---- */
+async function platformSku(dryRun) {
+  const it = window._pfSkuItem;
+  if (!it) { toast("No item", "search and pick an itemdata item first", "warn"); return; }
+  if (!dryRun && !confirm(`Create a GoodsDb SKU for "${it.name || it.alias}" (${it.id})?`)) return;
+  const r = await API.send("POST", "/api/platform/goods-sku", {
+    itemId: Number(it.id), name: pfVal("sku-name") || null, quantity: Number(pfVal("sku-qty")) || 1,
+    goodsId: Number(pfVal("sku-gid")) || null, dryRun,
+  }).catch((e) => ({ ok: false, error: e.message }));
+  if (r.dryRun) {
+    toast("SKU plan", `goodsId ${r.plan.goodsId} · platform item ${r.plan.itemId} · key ${r.plan.gameItemKey}\n${r.plan.name} ×${r.plan.quantity}${r.plan.reusedExistingItem ? " (reuses an existing platform item)" : ""}`, "warn", 9000);
+    return;
+  }
+  toast(r.ok ? `SKU ${r.plan.goodsId} created` : "SKU failed",
+    r.ok ? `type GoodsId ${r.plan.goodsId} into Send item. Shows up in its picker once the catalog cache refreshes (≤5 min). ${r.note}` : (r.error || ""),
+    r.ok ? "ok" : "err", 10000);
+}
+
+async function platformMail(dryRun) {
+  const c = window._pfMailChar;
+  if (!c) { toast("No recipient", "find and select a character first", "warn"); return; }
+  const it = window._pfMailItem;
+  const money = Number(pfVal("ml-money")) || 0;
+  if (!it && !money) { toast("Empty mail", "pick an item or set gold", "warn"); return; }
+  if (!dryRun && !confirm(`Send mail to ${c.name} (${it ? `${it.name || it.alias} ×${pfVal("ml-amount") || 1}` : "no item"}${money ? `, ${money.toLocaleString()} gold` : ""})?`)) return;
+  const r = await API.send("POST", "/api/platform/mail", {
+    pcid: Number(c.pcid), itemId: it ? Number(it.id) : null, amount: Number(pfVal("ml-amount")) || 1,
+    money: money || null, title: pfVal("ml-title") || null, message: pfVal("ml-msg") || null, dryRun,
+  }).catch((e) => ({ ok: false, error: e.message }));
+  if (r.dryRun) {
+    const p = r.plan;
+    toast("Mail plan", `post ${p.postId} → ${p.recipient.name} (world ${p.recipient.worldId}, pcid ${p.recipient.pcid})\n${p.item ? `${p.item.name} ×${p.item.amount}` : ""}${p.money ? `${p.item ? " + " : ""}${Number(p.money).toLocaleString()} gold` : ""}\ntitle: ${p.title}`, "warn", 10000);
+    return;
+  }
+  toast(r.ok ? `Mail ${r.plan.postId} queued` : "Mail failed", r.ok ? r.note : (r.error || ""), r.ok ? "ok" : "err", 10000);
+}
 
 async function platformReset(dryRun) {
   if (!platformAccount) return;

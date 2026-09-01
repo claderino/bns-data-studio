@@ -91,6 +91,13 @@ BnSFindings repo: findings/stservers-platform-map.md, findings/stservers-capabil
 - **Reset password** — SRP verifiers are AuthSrv-internal (custom construction), so a reset
   rebuilds the account via AppGate and relinks every UserId-keyed row across the platform DBs
   (dry-run plan shown first).
+- **Goods editor** — creates a GoodsDb SKU for any itemdata item (search the overlay by name,
+  alias or id): mints the `GameItems.GameItemKey` (base64 big-endian itemdata id) plus the
+  `Items`/`Goods`/`GoodsItems` rows, then the new GoodsId works in Send item.
+- **In-game mail** — writes `PostOfficeDB.Post` + `AttachedItem` like the platform's own system
+  mail: recipient from `LobbyDB.Character`, grocery attachments + optional gold. The platform
+  mirrors these into the game mailbox (`BlGame01.SystemPost`) when the recipient's server
+  processes them (next login / mailbox open).
 
 Connection settings (gate URLs, app id/secret, SQL instance) default to this machine's layout and
 can be overridden via the `platform` section of `gui-settings.json`. Treat the Config folder of

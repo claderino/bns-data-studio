@@ -2147,16 +2147,24 @@ string PlatformPasswordHash(string loginName, string password) =>
 // queries round-trip a temp file instead of reading stdout.
 List<string[]> SqlQuery(string database, string sql, bool utf8 = false)
 {
-    var args = new List<string> { "-S", Pf().SqlInstance, "-d", database, "-Q", sql, "-h", "-1", "-W", "-s", "|" };
+    // -Q (command-line query) and -i (input file) are mutually exclusive, so the query rides
+    // the command line only in the ASCII path.
+    var args = new List<string> { "-S", Pf().SqlInstance, "-d", database };
+    if (!utf8) args.AddRange(new[] { "-Q", sql });
+    args.AddRange(new[] { "-h", "-1", "-W", "-s", "|" });
     string output;
     if (utf8)
     {
-        var tmp = Path.Combine(Path.GetTempPath(), $"bns-gui-sql-{Guid.NewGuid():N}.txt");
-        args.AddRange(new[] { "-f", "65001", "-o", tmp });
+        // Both directions matter: -o output honors -f 65001, and a UTF-8 input file (-i) keeps
+        // non-ASCII literals in the query itself (e.g. Thai CharacterName LIKE patterns) intact.
+        var tmp = Path.Combine(Path.GetTempPath(), $"bns-gui-sql-{Guid.NewGuid():N}.sql");
+        var outp = Path.Combine(Path.GetTempPath(), $"bns-gui-sql-{Guid.NewGuid():N}.txt");
+        File.WriteAllText(tmp, sql, new System.Text.UTF8Encoding(true));
+        args.AddRange(new[] { "-f", "65001", "-i", tmp, "-o", outp });
         var (ok, _) = RunProcessSync("sqlcmd", args);
         if (!ok) throw new InvalidOperationException("sqlcmd failed for " + database);
-        output = File.Exists(tmp) ? File.ReadAllText(tmp, System.Text.Encoding.UTF8) : "";
-        try { File.Delete(tmp); } catch { }
+        output = File.Exists(outp) ? File.ReadAllText(outp, System.Text.Encoding.UTF8) : "";
+        try { File.Delete(tmp); File.Delete(outp); } catch { }
     }
     else
     {
@@ -2174,13 +2182,29 @@ List<string[]> SqlQuery(string database, string sql, bool utf8 = false)
     return rows;
 }
 
-(int affected, string output) SqlExec(string database, string sql)
+(int affected, string output) SqlExec(string database, string sql, bool utf8 = false)
 {
     // sqlcmd only prints "(N rows affected)" when NOCOUNT is off -- strip ours so the count is
     // visible, and sum across statements (a multi-statement script prints one line per statement).
     sql = System.Text.RegularExpressions.Regex.Replace(sql, @"SET\s+NOCOUNT\s+ON\s*;", "", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
-    var (ok, output) = RunProcessSync("sqlcmd", new[] { "-S", Pf().SqlInstance, "-d", database, "-Q", sql });
-    if (!ok) throw new InvalidOperationException("sqlcmd failed: " + output[..Math.Min(300, output.Length)]);
+    string output;
+    if (utf8)
+    {
+        // Same console-codepage caveat as SqlQuery: non-ASCII literals must ride in a UTF-8
+        // input file (-i) rather than the -Q command line.
+        var tmp = Path.Combine(Path.GetTempPath(), $"bns-gui-sql-{Guid.NewGuid():N}.sql");
+        File.WriteAllText(tmp, sql, new System.Text.UTF8Encoding(true));
+        var (ok, o) = RunProcessSync("sqlcmd", new[] { "-S", Pf().SqlInstance, "-d", database, "-i", tmp, "-f", "65001" });
+        try { File.Delete(tmp); } catch { }
+        if (!ok) throw new InvalidOperationException("sqlcmd failed: " + o[..Math.Min(300, o.Length)]);
+        output = o;
+    }
+    else
+    {
+        var (ok, o) = RunProcessSync("sqlcmd", new[] { "-S", Pf().SqlInstance, "-d", database, "-Q", sql });
+        if (!ok) throw new InvalidOperationException("sqlcmd failed: " + o[..Math.Min(300, o.Length)]);
+        output = o;
+    }
     if (System.Text.RegularExpressions.Regex.IsMatch(output, @"Msg \d+, Level 1[6]"))
         throw new InvalidOperationException("sql error: " + output[..Math.Min(400, output.Length)]);
     var total = 0;
@@ -2611,6 +2635,285 @@ SELECT ItemId, ISNULL(ItemName,''), ISNULL(ItemType,-1) FROM Items;
     }
 }
 
+// ---- Arbitrary-item pickers + GoodsDb SKU editor + PostOfficeDB mail sender ----
+// Shared family map for overlay (itemdata) lookups; mail attachments only have a known XML
+// shape for groceries (GroceryProperty), so the mail endpoint refuses other families.
+(string Family, string Table)[] ItemFamilyTables =
+{
+    ("grocery", "client_item_grocery"), ("costume", "client_item_costume"), ("accessory", "client_item_accessory"),
+    ("weapon", "client_item_weapon"), ("gem", "client_item_gem"),
+};
+
+string Sq(string s) => (s ?? "").Replace("'", "''");
+
+// GameItemKey encoding, inverse of the BuildGoodsCatalog decode: itemdata id -> 4-byte BE int -> base64.
+string EncodeGameItemKey(long id) =>
+    Convert.ToBase64String(new byte[] { (byte)(id >> 24), (byte)(id >> 16), (byte)(id >> 8), (byte)id });
+
+OverlayItemInfo? OverlayItemById(SqliteConnection conn, long id)
+{
+    foreach (var (family, table) in ItemFamilyTables)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = $"SELECT id, alias, name2, icon FROM \"{table}\" WHERE CAST(id AS TEXT) = @id LIMIT 1";
+        cmd.Parameters.AddWithValue("@id", id.ToString());
+        using var r = cmd.ExecuteReader();
+        if (!r.Read()) continue;
+        var alias = r.IsDBNull(1) ? null : Convert.ToString(r.GetValue(1));
+        var name2 = r.IsDBNull(2) ? null : Convert.ToString(r.GetValue(2));
+        var icon = r.IsDBNull(3) ? null : Convert.ToString(r.GetValue(3));
+        string? name = null;
+        if (name2 != null || alias != null)
+        {
+            using var tc = conn.CreateCommand();
+            tc.CommandText = "SELECT text FROM client_text WHERE alias = @a LIMIT 1";
+            tc.Parameters.AddWithValue("@a", name2 ?? "Item.Name." + alias);
+            name = tc.ExecuteScalar() as string;
+        }
+        return new OverlayItemInfo(id, name ?? alias ?? id.ToString(), alias, icon, family);
+    }
+    return null;
+}
+
+// Search the overlay's itemdata by id, alias prefix or display-name substring (client_text).
+app.MapGet("/api/platform/items", (string? search) =>
+{
+    var q = (search ?? "").Trim();
+    if (q.Length == 0 || q.Length > 40) return Results.Json(new { ok = false, error = "search empty or too long" });
+    var like = "%" + Sq(q) + "%";
+    var prefix = Sq(q) + "%";
+    using var conn = new SqliteConnection($"Data Source={AppConfig.DbPath}");
+    conn.Open();
+    var found = new Dictionary<long, OverlayItemInfo>();
+    foreach (var (family, table) in ItemFamilyTables)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = $"SELECT id, alias, name2, icon FROM \"{table}\" WHERE CAST(id AS TEXT) = @q OR alias LIKE @p LIMIT 30";
+        cmd.Parameters.AddWithValue("@q", q);
+        cmd.Parameters.AddWithValue("@p", prefix);
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+        {
+            var id = Convert.ToInt64(r.GetValue(0));
+            if (!found.ContainsKey(id))
+                found[id] = new OverlayItemInfo(id, null, r.IsDBNull(1) ? null : Convert.ToString(r.GetValue(1)),
+                    r.IsDBNull(3) ? null : Convert.ToString(r.GetValue(3)), family);
+        }
+    }
+    // display-name matches: client_text -> "Item.Name2.<alias>" key -> family-table row
+    var textHits = new Dictionary<string, string>();
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT alias, text FROM client_text WHERE text LIKE @l AND (alias LIKE 'Item.Name2.%' OR alias LIKE 'Item.Name.%') LIMIT 60";
+        cmd.Parameters.AddWithValue("@l", like);
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+        {
+            var key = Convert.ToString(r.GetValue(0))!;
+            var itemAlias = key.StartsWith("Item.Name2.") ? key["Item.Name2.".Length..] : key["Item.Name.".Length..];
+            textHits[itemAlias] = Convert.ToString(r.GetValue(1))!;
+        }
+    }
+    foreach (var chunk in textHits.Keys.ToList().Chunk(200))
+        foreach (var (family, table) in ItemFamilyTables)
+        {
+            using var cmd = conn.CreateCommand();
+            var ps = chunk.Select((_, i) => $"@a{i}").ToList();
+            cmd.CommandText = $"SELECT id, alias, name2, icon FROM \"{table}\" WHERE alias IN ({string.Join(",", ps)}) LIMIT 40";
+            for (var i = 0; i < chunk.Length; i++) cmd.Parameters.AddWithValue(ps[i], chunk[i]);
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+            {
+                var id = Convert.ToInt64(r.GetValue(0));
+                if (!found.ContainsKey(id))
+                    found[id] = new OverlayItemInfo(id, null, r.IsDBNull(1) ? null : Convert.ToString(r.GetValue(1)),
+                        r.IsDBNull(3) ? null : Convert.ToString(r.GetValue(3)), family);
+            }
+        }
+    // fill display names for rows that came from id/alias search
+    foreach (var id in found.Keys.Where(k => found[k].Name == null && found[k].Alias != null).ToList())
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT text FROM client_text WHERE alias IN (@a1, @a2) LIMIT 1";
+        cmd.Parameters.AddWithValue("@a1", "Item.Name2." + found[id].Alias);
+        cmd.Parameters.AddWithValue("@a2", "Item.Name." + found[id].Alias);
+        var t = cmd.ExecuteScalar() as string;
+        if (t != null) found[id] = found[id] with { Name = t };
+    }
+    var items = found.Values.OrderBy(i =>
+            i.Id.ToString() == q ? 0 : (i.Alias ?? "").StartsWith(q, StringComparison.OrdinalIgnoreCase) ? 1
+            : (i.Name ?? "").StartsWith(q, StringComparison.OrdinalIgnoreCase) ? 2 : 3)
+        .ThenBy(i => i.Id).Take(40).Select(i => new { i.Id, name = i.Name ?? i.Alias, i.Alias, i.Icon, i.Family })
+        .ToList();
+    return Results.Json(new { ok = true, count = items.Count, items });
+});
+
+// Character picker for mail addressing: LobbyDB.Character by name prefix, PCID, or the
+// GameAccountID shown in the account detail card.
+app.MapGet("/api/platform/characters", (string? search, string? accountId) =>
+{
+    var q = (search ?? "").Trim();
+    string where;
+    if (Guid.TryParse(accountId, out var gid)) where = $"GameAccountID = '{gid}'";
+    else if (q.Length == 0) return Results.Json(new { ok = false, error = "nothing to search" });
+    else if (long.TryParse(q, out _)) where = $"CAST(PCID AS varchar) = '{Sq(q)}'";
+    else where = $"CharacterName LIKE N'{Sq(q)}%'";
+    var rows = SqlQuery("LobbyDB", $"""
+SET NOCOUNT ON;
+SELECT PCID, WorldID, CharacterName, Job, Level, CONVERT(varchar(19), LastPlayEndTime, 120), CAST(GameAccountID AS varchar(36))
+FROM [Character] WHERE {where} ORDER BY LastPlayEndTime DESC;
+""", utf8: true);
+    var chars = rows.Select(r => new
+    {
+        pcid = r[0].Trim(), worldId = r[1].Trim(), name = r[2].Trim(), job = r[3].Trim(),
+        level = r[4].Trim(), lastPlay = r[5].Trim(), gameAccountId = r[6].Trim(),
+    }).Take(20).ToList();
+    return Results.Json(new { ok = true, count = chars.Count, characters = chars });
+});
+
+// Create a GoodsDb SKU that delivers an arbitrary itemdata item: mints a GameItemKey
+// (base64 BE int32 of the itemdata id) plus the Items/GameItems/Goods/GoodsItems rows, copying
+// the field pattern of live SKU 80162 (app group bnsgrnTH, GoodsType 3, DeliveryType 1, ...).
+app.MapPost("/api/platform/goods-sku", (GoodsSkuRequest body) =>
+{
+    if (body.ItemId is null or < 1 or > 2_100_000_000) return Results.Json(new { ok = false, error = "bad itemdata id" });
+    var qty = body.Quantity is >= 1 and <= 1000 ? body.Quantity.Value : 1;
+    OverlayItemInfo? info;
+    using (var conn = new SqliteConnection($"Data Source={AppConfig.DbPath}"))
+    {
+        conn.Open();
+        info = OverlayItemById(conn, body.ItemId.Value);
+    }
+    if (info == null) return Results.Json(new { ok = false, error = $"itemdata id {body.ItemId} not found in the overlay" });
+
+    // reuse the platform ItemId if some SKU already bridges to this game id
+    var key = EncodeGameItemKey(body.ItemId.Value);
+    var existing = SqlQuery("GoodsDb", $"SET NOCOUNT ON; SELECT ItemId FROM GameItems WHERE GameItemKey = '{key}';");
+    var reuse = existing.Count > 0 && existing[0].Length > 0 && long.TryParse(existing[0][0], out _);
+    long itemId;
+    if (reuse) itemId = long.Parse(existing[0][0]);
+    else itemId = Math.Max(
+        long.Parse(SqlQuery("GoodsDb", "SET NOCOUNT ON; SELECT ISNULL(MAX(ItemId),0) FROM Items WHERE ItemId < 90000;")[0][0]),
+        long.Parse(SqlQuery("GoodsDb", "SET NOCOUNT ON; SELECT ISNULL(MAX(ItemId),0) FROM GameItems;")[0][0])) + 1;
+    var goodsId = body.GoodsId is >= 1 and < 90000 ? body.GoodsId.Value
+        : int.Parse(SqlQuery("GoodsDb", "SET NOCOUNT ON; SELECT ISNULL(MAX(GoodsId),0) + 1 FROM Goods;")[0][0]);
+    var name = string.IsNullOrWhiteSpace(body.Name) ? (info.Name ?? info.Alias ?? ("item " + body.ItemId)) : body.Name.Trim();
+    var plan = new
+    {
+        goodsId, itemId, gameItemKey = key, name, quantity = qty,
+        itemdataId = body.ItemId, family = info.Family, alias = info.Alias, icon = info.Icon, reusedExistingItem = reuse,
+    };
+    if (body.DryRun == true) return Results.Json(new { ok = true, dryRun = true, plan });
+
+    var itemIns = reuse ? "" : $"""
+IF NOT EXISTS (SELECT 1 FROM Items WHERE ItemId = {itemId})
+INSERT INTO Items (ItemId, ItemName, ItemAppGroupCode, ItemType, IsConsumable, BasicPrice, BasicCurrencyGroupId, Changed, ChangerAdminAccount)
+VALUES ({itemId}, N'{Sq(name)}', 'bnsgrnTH', 3, 0, 0, 69, SYSDATETIMEOFFSET(), 'bns-gui');
+""";
+    var gameIns = reuse ? "" : $"""
+IF NOT EXISTS (SELECT 1 FROM GameItems WHERE ItemId = {itemId})
+INSERT INTO GameItems (ItemId, GameItemKey, GameItemData) VALUES ({itemId}, '{key}', 'AAAAAAAAAAA=');
+""";
+    var (affected, output) = SqlExec("GoodsDb", $"""
+SET XACT_ABORT ON;
+BEGIN TRANSACTION;
+{itemIns}
+{gameIns}
+INSERT INTO Goods (GoodsId, GoodsName, GoodsAppGroupCode, GoodsType, DeliveryType, SaleStatus, EffectiveFrom, EffectiveTo,
+    SaleableQuantity, RefundUnitCode, IsRefundable, IsAvailableRecurringPayment, Changed, ChangerAdminAccount,
+    GoodsDescription, GoodsData, ParentGoodsId, GoodsPurchaseType, SelectableItemQuantity, GoodsPurchaseCheckMask)
+VALUES ({goodsId}, N'{Sq(name)}', 'bnsgrnTH', 3, 1, 2, SYSDATETIMEOFFSET(), '2099-12-31 23:59:59 +00:00',
+    0, 1, 0, 1, SYSDATETIMEOFFSET(), 'bns-gui', N'{Sq(name)}', 'AAAAAAE=', NULL, 1, NULL, 0);
+INSERT INTO GoodsItems (GoodsId, ItemId, ItemQuantity, ItemExpirationType, ItemExpireAt, ItemExpirationDuration,
+    ItemData, DeliveryPriority, LimitedGameServerMask, IsSelectableItem)
+VALUES ({goodsId}, {itemId}, {qty}, 0, NULL, NULL, 'AAAAAAEA', 1, NULL, NULL);
+COMMIT;
+""", utf8: true);
+    return Results.Json(new
+    {
+        ok = affected >= 2, plan, affected,
+        note = "SKU rows inserted. Services that cache GoodsDb grids (DeliverySrv, ShowcaseSrv) may need a restart before the new SKU resolves.",
+    });
+});
+
+// In-game mail via PostOfficeDB: Post + AttachedItem rows addressed like the platform's own
+// deliveries (system sender svc 2 / WID 10030; recipient = WorldID+PCID+name from LobbyDB).
+// The running platform mirrors these into BlGame01.SystemPost (verified: post 34 -> 20, 2026-08).
+app.MapPost("/api/platform/mail", (MailSendRequest body) =>
+{
+    if (body.Pcid < 1) return Results.Json(new { ok = false, error = "bad pcid" });
+    var ch = SqlQuery("LobbyDB", $"SET NOCOUNT ON; SELECT PCID, WorldID, CharacterName FROM [Character] WHERE PCID = {body.Pcid};", utf8: true);
+    if (ch.Count == 0) return Results.Json(new { ok = false, error = $"character {body.Pcid} not found in LobbyDB.Character" });
+    var pcid = long.Parse(ch[0][0]);
+    var world = int.Parse(ch[0][1]);
+    var charName = ch[0][2].Trim();
+
+    OverlayItemInfo? info = null;
+    if (body.ItemId is > 0)
+    {
+        using (var conn = new SqliteConnection($"Data Source={AppConfig.DbPath}"))
+        {
+            conn.Open();
+            info = OverlayItemById(conn, body.ItemId.Value);
+        }
+        if (info == null) return Results.Json(new { ok = false, error = $"itemdata id {body.ItemId} not found in the overlay" });
+        if (info.Family != "grocery")
+            return Results.Json(new { ok = false, error = $"family '{info.Family}' attachments have no known XML shape (only grocery/GroceryProperty is verified) -- refused" });
+    }
+    var amount = body.Amount is >= 1 and <= 1_000_000 ? body.Amount.Value : 1;
+    var money = body.Money is >= 1 and <= 10_000_000_000 ? body.Money.Value : 0;
+    if (info == null && money == 0) return Results.Json(new { ok = false, error = "need an item and/or money" });
+
+    var title = string.IsNullOrWhiteSpace(body.Title)
+        ? (info != null ? $"ID={body.ItemId};AMOUNT={amount};LV=1" : $"MONEY={money}")
+        : body.Title.Trim();
+    var seq = SqlQuery("PostOfficeDB", "SET NOCOUNT ON; SELECT ISNULL(MAX(InvoiceID),0) + 1 FROM Post;");
+    var invoiceId = long.Parse(seq[0][0]);
+    var attachSql = "";
+    var itemNo = 1;
+    if (info != null)
+        attachSql += $"""
+INSERT INTO AttachedItem (PostID, ItemNO, ItemType, Category, InstanceID, DataID, Level, Amount, ItemXmlData)
+VALUES (@pid, {itemNo++}, 3, 6, NULL, {body.ItemId}, 1, {amount}, N'<GroceryProperty depot="101" pos="1" data-id="{body.ItemId}" level="1" exp="0" sequestration="0" count="{amount}"/>');
+""";
+    if (money > 0)
+        attachSql += $"""
+INSERT INTO AttachedItem (PostID, ItemNO, ItemType, Category, InstanceID, DataID, Level, Amount, ItemXmlData)
+VALUES (@pid, {itemNo++}, 1, 1, NULL, NULL, NULL, {money}, NULL);
+""";
+    object BuildMailPlan(long? postId) => new
+    {
+        postId, invoiceId, recipient = new { pcid, worldId = world, name = charName },
+        item = info != null ? new { body.ItemId, name = info.Name, alias = info.Alias, amount } : null,
+        money, title, message = (body.Message ?? "").Trim(),
+    };
+    if (body.DryRun == true) return Results.Json(new { ok = true, dryRun = true, plan = BuildMailPlan(null) });
+
+    // Post.PostID is IDENTITY (the gaps in live ids are deletes); SCOPE_IDENTITY feeds the
+    // AttachedItem rows in the same batch.
+    var (affected, output) = SqlExec("PostOfficeDB", $"""
+SET QUOTED_IDENTIFIER ON; -- AttachedItem.ItemXmlData is an xml column; inserts require this ON
+SET XACT_ABORT ON;
+BEGIN TRANSACTION;
+DECLARE @pid bigint;
+INSERT INTO Post (InvoiceID, PostType, DeliveryReason, PostHint, SenderServiceType, SenderWID,
+    SenderPCID, SenderAccountID, SenderWorldName, SenderName, RecipientWID, RecipientPCID, RecipientName,
+    PostTitle, PostMessage, PostStatus, RegistrationTime, LastStatusUpdateTime)
+VALUES ({invoiceId}, 1, 1, NULL, 2, 10030, NULL, NULL, NULL, NULL, {world}, {pcid}, N'{Sq(charName)}',
+    N'{Sq(title)}', N'{Sq((body.Message ?? "").Trim())}', 3, GETDATE(), GETDATE());
+SET @pid = SCOPE_IDENTITY();
+{attachSql}
+SELECT @pid AS PostID;
+COMMIT;
+""", utf8: true);
+    var postId = System.Text.RegularExpressions.Regex.Match(output, @"(\d+)\s*\r?\n\s*\(1 rows? affected\)").Groups[1].Value;
+    return Results.Json(new
+    {
+        ok = affected >= 1 && long.TryParse(postId, out _), plan = BuildMailPlan(long.TryParse(postId, out var p) ? p : null), affected,
+        note = "PostOfficeDB row written exactly like the platform's own system mail (status 3, system sender). The platform mirrors these into BlGame01.SystemPost, where the game client's mailbox reads them.",
+    });
+});
+
 app.MapGet("/api/icon", async (string? name) =>
 {
     if (string.IsNullOrWhiteSpace(name)) return Results.NotFound();
@@ -2648,6 +2951,9 @@ record GoodsCatalogCache(DateTime At, List<GoodsSku> Goods);
 record GoodsSku(long GoodsId, string Name, int GoodsType, int SaleStatus, List<GoodsComponent> Items);
 record GoodsComponent(long ItemId, long? GameItemId, string ZhName, int ItemType, int Quantity, bool Selectable,
     string? OverlayName, string? Alias, string? Icon, string Family);
+record GoodsSkuRequest(long? ItemId, string? Name, int? Quantity, int? GoodsId, bool? DryRun);
+record MailSendRequest(long Pcid, long? ItemId, long? Amount, long? Money, string? Title, string? Message, bool? DryRun);
+record OverlayItemInfo(long Id, string? Name, string? Alias, string? Icon, string Family);
 record FamilyConfig(string ServerTable, string ClientTable, string? ConfigTable);
 record DuplicateItemRequest(long TemplateId, long TemplateLevel, long? NewId, long? NewLevel, string? Name, string? Description);
 record CloneRowRequest(long TemplateRow, string Alias);
