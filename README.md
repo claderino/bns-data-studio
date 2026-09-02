@@ -84,18 +84,21 @@ BnSFindings repo: findings/stservers-platform-map.md, findings/stservers-capabil
   `POST /virtual_currency/<user>/deposit.json` (VirtualCurrencySrv executes it; balance is live
   immediately). Currencies 50 = paid / 51 = free NCoin. Direct `Deposits` inserts are unsafe —
   the service rewrites user ledgers and purges rows inserted behind its back.
-- **Send item** — queues a row into `DeliveryDb.DeliveryReception` (experimental: whether the
-  running DeliverySrv picks up externally inserted rows is unverified). The goods picker above the
-  form searches the `GoodsDb` catalogue (999 shop SKUs) and resolves each SKU through
+- **Send item** — delivers through the running DeliverySrv (AppGate
+  `POST /delivery/deliver.json`): processed synchronously into the recipient's in-game mail.
+  The goods picker searches the `GoodsDb` catalogue and resolves each SKU through
   `GoodsItems` → `GameItems.GameItemKey` (base64 big-endian int = the itemdata id) to the overlay's
   item entry, showing the in-game display name (`client_text`), alias, family and atlas icon.
   Bundles show every component (pseudo-items like VIP days/points have no itemdata id and no icon).
+  (Raw `DeliveryReception` inserts are ignored by the running service — never use them.)
 - **Reset password** — SRP verifiers are AuthSrv-internal (custom construction), so a reset
   rebuilds the account via AppGate and relinks every UserId-keyed row across the platform DBs
-  (dry-run plan shown first).
-- **Goods editor** — creates a GoodsDb SKU for any itemdata item (search the overlay by name,
-  alias or id): mints the `GameItems.GameItemKey` (base64 big-endian itemdata id) plus the
-  `Items`/`Goods`/`GoodsItems` rows, then the new GoodsId works in Send item.
+  (dry-run plan shown first; the relink UPDATEs are raw writes into service-owned tables —
+  same risk class the currency purge exposed, so treat the execute path with care).
+- **Goods editor** — creates a SKU for any itemdata item through GoodsSrv (AppGate
+  `/goods/add_item.json` + `add_goods.json`): mints the `GameItems.GameItemKey` and all catalog
+  rows via the service, so the new GoodsId is usable in Send item immediately. Raw GoodsDb
+  inserts would be invisible to the running services (cached catalog).
 - **In-game mail** — writes `PostOfficeDB.Post` + `AttachedItem` like the platform's own system
   mail: recipient from `LobbyDB.Character`, grocery attachments + optional gold. The platform
   mirrors these into the game mailbox (`BlGame01.SystemPost`) when the recipient's server

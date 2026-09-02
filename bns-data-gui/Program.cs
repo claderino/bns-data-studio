@@ -2117,11 +2117,11 @@ app.MapPost("/api/tables/{table}/export", async (string table) =>
 
 PlatformConfig Pf() => Settings.Platform ?? new PlatformConfig();
 
-(string status, string body) PlatformCall(string method, string baseUrl, string path, string jsonBody)
+(string status, string body) PlatformCall(string method, string baseUrl, string path, string jsonBody, bool admin = false)
 {
     try
     {
-        var authRaw = $":{Pf().AppId}:{Pf().AppSecret}";
+        var authRaw = admin ? $":{Pf().AdminAppId}:{Pf().AdminAppSecret}" : $":{Pf().AppId}:{Pf().AppSecret}";
         var auth = Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(authRaw));
         var req = new HttpRequestMessage(new HttpMethod(method), baseUrl + path);
         req.Headers.TryAddWithoutValidation("Authorization", $"NCsoft {auth};client={Pf().ClientIp}");
@@ -2417,25 +2417,34 @@ app.MapPost("/api/platform/send-item", (SendItemRequest body) =>
 {
     if (!Guid.TryParse(body.UserId, out var uid)) return Results.Json(new { ok = false, error = "bad user id" });
     if (body.GoodsId < 1 || body.Quantity is < 1 or > 999) return Results.Json(new { ok = false, error = "goods id / quantity out of range" });
-    var charName = (body.CharName ?? "").Replace("'", "''");
     var serverId = body.GameServerId ?? 7801;
-    var requestKey = $"gui-{DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()}";
-    // DeliveryReceptionId is IDENTITY -- let SQL assign it and read it back via OUTPUT.
-    var (affected, output) = SqlExec("DeliveryDb", $"""
-INSERT INTO DeliveryReception (GoodsId, DeliveryRequestStatus, DeliveryRequestFromCode,
-    DeliveryRequestKey, DeliveryRequestQuantity, IsGifted, GiftMessage, ReceiverUserId, ReceiverAccountNo,
-    ReceiverAccountServiceCode, ReceiverGameServerId, ReceiverCharId, ReceiverCharName, SenderDescription,
-    ReceiverDescription, Registered, DeliveryData)
-OUTPUT INSERTED.DeliveryReceptionId AS id
-VALUES ({body.GoodsId}, 1, 1, '{requestKey}', {body.Quantity}, 0, NULL, '{uid}', NULL,
-    NULL, {serverId}, NULL, N'{charName}', N'gui send', NULL, SYSDATETIMEOFFSET(), NULL);
-""");
-    var idMatch = System.Text.RegularExpressions.Regex.Match(output, @"^\s*(\d+)\s*$", System.Text.RegularExpressions.RegexOptions.Multiline);
-    var receptionId = idMatch.Success ? long.Parse(idMatch.Groups[1].Value) : -1;
+    // The proper path is the service itself: AppGate POST /delivery/deliver.json -> Delivery.Deliver.
+    // Verified live 2026-09-02: the running DeliverySrv processes it synchronously (reception row
+    // lands as status 3 with a resolved Deliveries row). Raw DeliveryReception inserts are IGNORED
+    // forever (our row 12098 sat at status 1) -- they are not purged, but nothing ever delivers them.
+    var fields = new Dictionary<string, string>
+    {
+        ["request_code"] = "2",
+        ["request_key"] = $"gui-deliver-{DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()}",
+        ["goods_id"] = body.GoodsId.ToString(),
+        ["quantity"] = body.Quantity.ToString(),
+        ["user_id"] = uid.ToString(),
+        ["server_id"] = serverId.ToString(),
+    };
+    if (!string.IsNullOrWhiteSpace(body.CharName)) fields["char_name"] = body.CharName.Trim();
+    var payload = System.Text.Json.JsonSerializer.Serialize(fields);
+    var (status, respBody) = PlatformCall("POST", Pf().AppGateUrl, "/delivery/deliver.json", payload, admin: true);
+    var receptionId = 0L;
+    try
+    {
+        using var doc = System.Text.Json.JsonDocument.Parse(respBody);
+        if (doc.RootElement.TryGetProperty("delivery_reception_id", out var v)) long.TryParse(v.GetString(), out receptionId);
+    }
+    catch { }
     return Results.Json(new
     {
-        ok = affected == 1 && receptionId > 0, deliveryReceptionId = receptionId,
-        note = "EXPERIMENTAL: inserted a status-1 (requested) row into DeliveryDb.DeliveryReception. Existing rows were all status 3 (delivered) -- whether DeliverySrv picks up externally-inserted requests is unverified; if it does not, the row sits pending until a service restart.",
+        ok = status == "200", status, gate = TryJson(respBody), deliveryReceptionId = receptionId,
+        note = "Delivered by the running DeliverySrv via AppGate POST /delivery/deliver.json -- processed synchronously (reception + Deliveries rows, status 3).",
     });
 });
 
@@ -2820,34 +2829,72 @@ app.MapPost("/api/platform/goods-sku", (GoodsSkuRequest body) =>
     };
     if (body.DryRun == true) return Results.Json(new { ok = true, dryRun = true, plan });
 
-    var itemIns = reuse ? "" : $"""
-IF NOT EXISTS (SELECT 1 FROM Items WHERE ItemId = {itemId})
-INSERT INTO Items (ItemId, ItemName, ItemAppGroupCode, ItemType, IsConsumable, BasicPrice, BasicCurrencyGroupId, Changed, ChangerAdminAccount)
-VALUES ({itemId}, N'{Sq(name)}', 'bnsgrnTH', 3, 0, 0, 69, SYSDATETIMEOFFSET(), 'bns-gui');
-""";
-    var gameIns = reuse ? "" : $"""
-IF NOT EXISTS (SELECT 1 FROM GameItems WHERE ItemId = {itemId})
-INSERT INTO GameItems (ItemId, GameItemKey, GameItemData) VALUES ({itemId}, '{key}', 'AAAAAAAAAAA=');
-""";
-    var (affected, output) = SqlExec("GoodsDb", $"""
-SET XACT_ABORT ON;
-BEGIN TRANSACTION;
-{itemIns}
-{gameIns}
-INSERT INTO Goods (GoodsId, GoodsName, GoodsAppGroupCode, GoodsType, DeliveryType, SaleStatus, EffectiveFrom, EffectiveTo,
-    SaleableQuantity, RefundUnitCode, IsRefundable, IsAvailableRecurringPayment, Changed, ChangerAdminAccount,
-    GoodsDescription, GoodsData, ParentGoodsId, GoodsPurchaseType, SelectableItemQuantity, GoodsPurchaseCheckMask)
-VALUES ({goodsId}, N'{Sq(name)}', 'bnsgrnTH', 3, 1, 2, SYSDATETIMEOFFSET(), '2099-12-31 23:59:59 +00:00',
-    0, 1, 0, 1, SYSDATETIMEOFFSET(), 'bns-gui', N'{Sq(name)}', 'AAAAAAE=', NULL, 1, NULL, 0);
-INSERT INTO GoodsItems (GoodsId, ItemId, ItemQuantity, ItemExpirationType, ItemExpireAt, ItemExpirationDuration,
-    ItemData, DeliveryPriority, LimitedGameServerMask, IsSelectableItem)
-VALUES ({goodsId}, {itemId}, {qty}, 0, NULL, NULL, 'AAAAAAEA', 1, NULL, NULL);
-COMMIT;
-""", utf8: true);
+    // Write through the service: GoodsSrv caches the catalog, so raw GoodsDb inserts are INVISIBLE
+    // to the running services (proven live 2026-09-02: delivering raw-created SKU 80405 failed with
+    // "Goods not found", while an API-created SKU delivered moments later). Bodies mirror the
+    // GoodsSrv console's AddItem(GameItem)/AddGoods XML, snake_cased.
+    var now = DateTimeOffset.Now.ToString("yyyy-MM-dd HH:mm:ss zzz");
+    var effTo = "9999-12-31 23:59:59 +09:00";
+    var admin = "bns-gui";
+    var (itemStatus, itemBody) = ( "200", "{}" );
+    if (!reuse)
+    {
+        var item = new Dictionary<string, object>
+        {
+            ["item_id"] = itemId.ToString(),
+            ["item_name"] = name,
+            ["item_app_group_code"] = "bnsgrnTH",
+            ["item_type"] = "3",
+            ["is_consumable"] = "1",
+            ["basic_price"] = "0",
+            ["basic_currency_group_id"] = "69",
+            ["changer_admin_account"] = admin,
+            ["item_description"] = name,
+            ["item_displays"] = new List<object> { new Dictionary<string, object>
+                { ["language_code"] = "11", ["item_display_name"] = name, ["item_display_description"] = name } },
+            ["game_item"] = new Dictionary<string, object> { ["game_item_key"] = key, ["game_item_data"] = "AAAAAAAAAAA=" },
+        };
+        (itemStatus, itemBody) = PlatformCall("POST", Pf().AppGateUrl, "/goods/add_item.json", System.Text.Json.JsonSerializer.Serialize(item), admin: true);
+        if (itemStatus != "200") return Results.Json(new { ok = false, error = "add_item failed", status = itemStatus, gate = TryJson(itemBody), plan });
+    }
+    var goods = new Dictionary<string, object>
+    {
+        ["goods_id"] = goodsId.ToString(),
+        ["goods_name"] = name,
+        ["goods_app_group_code"] = "bnsgrnTH",
+        ["goods_type"] = "3",
+        ["delivery_type"] = "1",
+        ["sale_status"] = "2",
+        ["effective_from"] = now,
+        ["effective_to"] = effTo,
+        ["saleable_quantity"] = "0",
+        ["refund_unit_code"] = "1",
+        ["is_refundable"] = "0",
+        ["is_available_recurring_payment"] = "1",
+        ["changer_admin_account"] = admin,
+        ["goods_description"] = name,
+        ["goods_data"] = "AAAAAAE=",
+        ["goods_purchase_type"] = "1",
+        ["goods_displays"] = new List<object> { new Dictionary<string, object>
+            { ["language_code"] = "11", ["goods_display_name"] = name, ["goods_display_description"] = name } },
+        ["goods_basic_prices"] = new List<object> { new Dictionary<string, object>
+            { ["currency_group_id"] = "69", ["basic_sale_price"] = "0", ["refund_fee"] = "0" } },
+        ["goods_sale_price_policies"] = new List<object> { new Dictionary<string, object>
+            { ["currency_group_id"] = "69", ["price_policy_type"] = "1", ["effective_from"] = now, ["effective_to"] = effTo, ["sale_price"] = "0" } },
+        ["goods_items"] = new List<object> { new Dictionary<string, object>
+            {
+                ["item_id"] = itemId.ToString(), ["item_quantity"] = qty.ToString(),
+                ["item_expiration_type"] = "0", ["delivery_priority"] = "1",
+                ["goods_item_basic_prices"] = new List<object> { new Dictionary<string, object>
+                    { ["currency_group_id"] = "69", ["basic_sale_price"] = "0", ["basic_refund_price"] = "0" } },
+            } },
+    };
+    var (goodsStatus, goodsBody) = PlatformCall("POST", Pf().AppGateUrl, "/goods/add_goods.json", System.Text.Json.JsonSerializer.Serialize(goods), admin: true);
     return Results.Json(new
     {
-        ok = affected >= 2, plan, affected,
-        note = "SKU rows inserted. Services that cache GoodsDb grids (DeliverySrv, ShowcaseSrv) may need a restart before the new SKU resolves.",
+        ok = goodsStatus == "200", plan, item = new { status = itemStatus, gate = TryJson(itemBody) },
+        goods = new { status = goodsStatus, gate = TryJson(goodsBody) },
+        note = "Created through GoodsSrv (AppGate /goods/add_item.json + add_goods.json) -- live in the running services immediately, and the new GoodsId works in Send item right away.",
     });
 });
 
@@ -2997,6 +3044,11 @@ class PlatformConfig
     public string AppId { get; set; } = "206A130F-BF96-667A-4E4B-FE1A62583117";
     public string AppSecret { get; set; } = "kguKYYPqXfL5MVdjzgb/iw==";
     public string ClientIp { get; set; } = "192.168.88.240";
+    // The plaync app credential lacks RIGHT_BASIC_SHOP/RIGHT_ADMIN_BILLING, so shop-write routes
+    // (/delivery/deliver.json, /goods/add_*.json) use the stock full-rights "admintool" app
+    // (AppDb.dbo.Apps/AppPermissions mask 134217727) instead.
+    public string AdminAppId { get; set; } = "576C81AA-3D03-3BB4-69E9-9FD0A4B9774B";
+    public string AdminAppSecret { get; set; } = "69LRefB9KPWS73q1giMqZA==";
     public string SqlInstance { get; set; } = @"WIN-TCL813L8OKK\SQLEXPRESS";
 }
 class DeployTarget

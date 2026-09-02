@@ -879,8 +879,8 @@ function platformRenderForms() {
        <div id="pf-goods-picked" class="faint" style="margin-top:4px;font-size:12px"></div>
      </div>` +
     formRows([["GoodsId", "pi-goods", "80162"], ["Quantity", "pi-qty", "1"], ["GameServerId", "pi-srv", "7801"], ["Char name (optional)", "pi-char", ""]]) +
-    `<button class="btn btn-sm" onclick="platformSendItem()" ${sel ? "" : "disabled"}>Queue delivery</button>
-     <div class="faint" style="margin-top:6px">GoodsId must be a GoodsDb shop SKU (use the catalogue above) — the platform resolves it to itemdata items at delivery time. Pickup of external rows by DeliverySrv is unverified.</div>`;
+    `<button class="btn btn-sm" onclick="platformSendItem()" ${sel ? "" : "disabled"}>Deliver item</button>
+     <div class="faint" style="margin-top:6px">GoodsId must be a GoodsDb shop SKU (use the catalogue above). Delivered synchronously by the running DeliverySrv via AppGate <span class="mono">/delivery/deliver.json</span> — the item lands in the recipient's in-game mail.</div>`;
   $("#pf-reset").innerHTML = (sel
     ? `<div class="sub">Rebuilds <b>${esc(sel.user.loginName)}</b> with a new password via AppGate, relinks every UserId-keyed row across the platform DBs, deletes the old row.</div>`
     : `<div class="empty">select an account above</div>`) +
@@ -910,7 +910,7 @@ function platformRenderForms() {
     </div>
     <button class="btn btn-sm" onclick="platformSku(true)">Preview</button>
     <button class="btn btn-sm btn-primary" onclick="platformSku(false)">Create SKU</button>
-    <div class="faint" style="margin-top:6px">Writes Items + GameItems (key = base64 big-endian itemdata id) + Goods + GoodsItems, copying live SKU 80162's field pattern. The new GoodsId then works in Send item.</div>`;
+    <div class="faint" style="margin-top:6px">Creates the SKU through GoodsSrv (AppGate <span class="mono">/goods/add_item.json</span> + <span class="mono">add_goods.json</span>) — the GameItemKey (base64 big-endian itemdata id) is minted for you, and the new GoodsId works in Send item immediately.</div>`;
   $("#pf-mail").innerHTML = `
     <div class="sub" style="margin:2px 0 4px">Recipient character (LobbyDB.Character)</div>
     <div style="display:flex;gap:8px;margin-bottom:6px">
@@ -1027,7 +1027,7 @@ async function platformGrant() {
 
 async function platformSendItem() {
   if (!platformAccount) return;
-  if (!confirm("Queue an item delivery row into DeliveryDb? (experimental — see notes)")) return;
+  if (!confirm("Deliver this goods item to the account via DeliverySrv?")) return;
   const r = await API.send("POST", "/api/platform/send-item", {
     userId: platformAccount.userId,
     goodsId: Number(pfVal("pi-goods")), quantity: Number(pfVal("pi-qty")),
@@ -1266,7 +1266,7 @@ async function platformSku(dryRun) {
     return;
   }
   toast(r.ok ? `SKU ${r.plan.goodsId} created` : "SKU failed",
-    r.ok ? `type GoodsId ${r.plan.goodsId} into Send item. Shows up in its picker once the catalog cache refreshes (≤5 min). ${r.note}` : (r.error || ""),
+    r.ok ? `type GoodsId ${r.plan.goodsId} into Send item — it works immediately (created through GoodsSrv). Appears in the picker once the catalog cache refreshes (≤5 min).` : (JSON.stringify(r.item?.gate || r.goods?.gate || r.error || "")),
     r.ok ? "ok" : "err", 10000);
 }
 
