@@ -2272,7 +2272,7 @@ app.MapGet("/api/platform/accounts", (string? search) =>
 SET NOCOUNT ON;
 SELECT u.UserId, u.LoginName, u.UserName, u.UserStatus, CONVERT(varchar(19), u.Created, 120),
        (SELECT COUNT(*) FROM PlatformGameDb.dbo.GameAccounts g WHERE g.UserId = u.UserId),
-       ISNULL((SELECT SUM(d.Amount) FROM VirtualCurrencyDb.dbo.Deposits d WHERE d.UserId = u.UserId AND d.CurrencyId = 51), 0)
+       ISNULL((SELECT SUM(d.Balance) FROM VirtualCurrencyDb.dbo.Deposits d WHERE d.UserId = u.UserId AND d.CurrencyId IN (50, 51)), 0)
 FROM Users u
 WHERE u.LoginName LIKE '{like}' OR u.UserName LIKE '{like}'
 ORDER BY u.Created DESC;
@@ -2374,29 +2374,42 @@ app.MapPost("/api/platform/grant-currency", (GrantCurrencyRequest body) =>
     if (body.Amount is < 1 or > 1_000_000_000) return Results.Json(new { ok = false, error = "amount out of range" });
     // Currencies registry: 50 = paid NCoin, 51 = free NCoin (findings/platform-tab-2026-09-01.md).
     var currency = body.Currency is 50 or 51 ? body.Currency.Value : 51;
-    var reason = (body.Reason ?? "gui grant").Replace("'", "''")[..Math.Min(60, (body.Reason ?? "gui grant").Length)];
-    var last = SqlQuery("VirtualCurrencyDb", $"""
-SET NOCOUNT ON;
-SELECT ISNULL((SELECT TOP 1 Balance FROM Deposits WHERE UserId='{uid}' AND CurrencyId={currency} ORDER BY DepositId DESC), 0);
-""");
-    var balance = long.Parse(last[0][0]);
-    var newBalance = balance + body.Amount;
-    // DepositRequestKey is a varchar(50) uniqueness tag (existing data mixes numbers and free text
-    // like 'zhaod_test_111'), so mint one instead of deriving from MAX().
-    var requestKey = $"gui-{DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()}";
-    var (affected, output) = SqlExec("VirtualCurrencyDb", $"""
-SET NOCOUNT ON;
-INSERT INTO Deposits (UserId, CurrencyId, DepositReasonCode, Amount, Balance, IsRefundable,
-    EffectiveFrom, EffectiveTo, DepositRequestFromCode, DepositRequestKey, DepositReason, Registered,
-    IsPayBackAvailable, IsGifted)
-VALUES ('{uid}', {currency}, 2, {body.Amount}, {newBalance}, 0,
-    SYSDATETIMEOFFSET(), '9999-12-31 00:00:00 +09:00', 2, '{requestKey}', N'{reason}', SYSDATETIMEOFFSET(),
-    0, 0);
-""");
+    var reason = string.IsNullOrWhiteSpace(body.Reason) ? "gui grant" : body.Reason!.Trim()[..Math.Min(60, body.Reason.Trim().Length)];
+
+    // The ONLY safe write path is the service itself: AppGate (Config\Web.ini line ~696) maps
+    // POST /virtual_currency/<userId>/deposit.json to VirtualCurrency.Deposit. Proven live
+    // 2026-09-02: the service owns the Deposits table, keeps ledgers in its grid, and PURGES
+    // rows inserted behind its back (a raw 100k grant vanished when the service rewrote the
+    // user's ledger). Balance column semantics are remaining-per-deposit (FIFO), so our old
+    // running-total chain was also wrong.
+    string? previousBalance = null;
+    var (balStatus, balBody) = PlatformCall("GET", Pf().AppGateUrl, $"/virtual_currency/{uid}/balance.json?currencyGroupId=71", null);
+    if (balStatus == "200")
+    {
+        try
+        {
+            using var doc = System.Text.Json.JsonDocument.Parse(balBody);
+            foreach (var e in doc.RootElement.GetProperty("balance_info_list").EnumerateArray())
+                if (e.GetProperty("currency_id").GetString() == currency.ToString())
+                    previousBalance = e.GetProperty("balance").GetString();
+        }
+        catch { }
+    }
+    var payload = System.Text.Json.JsonSerializer.Serialize(new Dictionary<string, string>
+    {
+        ["currency_id"] = currency.ToString(),
+        ["amount"] = body.Amount.ToString(),
+        ["request_code"] = "2",
+        ["request_id"] = Guid.NewGuid().ToString(),
+        ["is_refundable"] = "0",
+        ["deposit_reason_code"] = "2",
+        ["deposit_reason"] = reason,
+    });
+    var (status, respBody) = PlatformCall("POST", Pf().AppGateUrl, $"/virtual_currency/{uid}/deposit.json", payload);
     return Results.Json(new
     {
-        ok = affected == 1, currency, previousBalance = balance, newBalance,
-        note = "Inserted into VirtualCurrencyDb.Deposits. The running VirtualCurrencySrv caches its ledger grid -- restart it (or the platform) before expecting the client to see the new balance.",
+        ok = status == "200", currency, status, gate = TryJson(respBody), previousBalance,
+        note = "Executed by the running VirtualCurrencySrv via AppGate (POST /virtual_currency/<user>/deposit.json) -- the new balance is live immediately, no service restart needed.",
     });
 });
 

@@ -80,8 +80,10 @@ BnSFindings repo: findings/stservers-platform-map.md, findings/stservers-capabil
 - **Create account** — `POST :6602 /account/create.json` through AppGate with the app credential
   (verified working; AuthSrv stores the SRP material itself).
 - **Verify password** — WebGate `/session/login.json`; proves credentials end-to-end.
-- **Grant NCoin** — inserts a ledger row into `VirtualCurrencyDb.Deposits` with balance chaining
-  (restart VirtualCurrencySrv for the running service to notice).
+- **Grant NCoin** — calls the real service API: AppGate
+  `POST /virtual_currency/<user>/deposit.json` (VirtualCurrencySrv executes it; balance is live
+  immediately). Currencies 50 = paid / 51 = free NCoin. Direct `Deposits` inserts are unsafe —
+  the service rewrites user ledgers and purges rows inserted behind its back.
 - **Send item** — queues a row into `DeliveryDb.DeliveryReception` (experimental: whether the
   running DeliverySrv picks up externally inserted rows is unverified). The goods picker above the
   form searches the `GoodsDb` catalogue (999 shop SKUs) and resolves each SKU through
